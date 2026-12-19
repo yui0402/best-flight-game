@@ -4,45 +4,56 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Skybound Courier — island mail run</title>
+<meta name="description" content="Skybound Courier: a golden-hour island mail-run flight game. Take off, thread eight delivery rings around the archipelago, and bring the little courier home before the fuel runs dry.">
 <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
-<div id="stage">
-  <canvas id="game"></canvas>
-  <div id="vignette"></div>
+<canvas id="game"></canvas>
 
-  <div id="title" class="overlay">
-    <div class="panel">
-      <h1>SKYBOUND COURIER</h1>
-      <p class="tag">The island mail run. Eight delivery rings, one tank of fuel,
-      and a runway waiting at the end of it.</p>
-      <div class="controls">
-        <div><span>Shift / Ctrl</span> throttle up / down</div>
-        <div><span>↑ ↓</span> pitch &nbsp; <span>← →</span> roll &nbsp; <span>A D</span> rudder</div>
-        <div><span>Mouse</span> hold and steer &nbsp; <span>Wheel</span> throttle</div>
-        <div><span>C</span> camera &nbsp; <span>B</span> wheel brake &nbsp; <span>P</span> pause &nbsp; <span>M</span> mute</div>
-      </div>
-      <button id="startBtn">Start engine</button>
-      <p class="fine">Fly the gold rings in order, then land back on the strip and stop.
-      Smooth landings, a fast round and fuel left in the tank all pay.</p>
+<div id="title" class="overlay">
+  <div class="card">
+    <div class="kicker">ISLAND AIR MAIL &middot; EST. GOLDEN HOUR</div>
+    <h1>Skybound Courier</h1>
+    <p class="brief">
+      The evening mail run: take off from the east-coast strip, thread all
+      <strong>eight delivery rings</strong> around the archipelago in order, then land
+      back on the runway and roll to a stop. Centre hits, a greased landing, spare
+      fuel and an unbent airframe all pay bonus. Mind the stall, the hills and the
+      fuel gauge &mdash; the sea is unforgiving.
+    </p>
+    <div class="controls">
+      <div><span>Shift / Ctrl</span> throttle up / down</div>
+      <div><span>&uarr; &darr;</span> pitch (nose down / up)</div>
+      <div><span>&larr; &rarr;</span> roll &amp; turn</div>
+      <div><span>A / D</span> rudder</div>
+      <div><span>Mouse hold</span> steer &middot; <span>wheel</span> throttle</div>
+      <div><span>B</span> brake &middot; <span>C</span> camera</div>
+      <div><span>P</span> pause &middot; <span>R</span> restart &middot; <span>M</span> mute</div>
     </div>
-  </div>
-
-  <div id="endcard" class="overlay hidden">
-    <div class="panel">
-      <h1 id="endTitle">Delivered</h1>
-      <div id="endStats"></div>
-      <button id="againBtn">Fly again</button>
-    </div>
-  </div>
-
-  <div id="paused" class="overlay hidden">
-    <div class="panel small">
-      <h1>Paused</h1>
-      <p class="tag">Press P to keep flying.</p>
-    </div>
+    <button id="startBtn" type="button">Start the run</button>
+    <div class="hint">or press Enter &mdash; sound starts with the engine</div>
   </div>
 </div>
+
+<div id="pause" class="overlay hidden">
+  <div class="card small">
+    <h2>Paused</h2>
+    <p>The mail can wait a moment.</p>
+    <button id="resumeBtn" type="button">Resume</button>
+    <div class="hint">P to resume &middot; R to restart the run</div>
+  </div>
+</div>
+
+<div id="endcard" class="overlay hidden">
+  <div class="card">
+    <div class="kicker" id="endKicker">RUN COMPLETE</div>
+    <h2 id="endTitle">Delivered</h2>
+    <div id="endStats"></div>
+    <button id="againBtn" type="button">Fly it again</button>
+    <div class="hint">or press R</div>
+  </div>
+</div>
+
 <script type="module" src="js/main.js"></script>
 </body>
 </html>
