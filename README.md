@@ -4,45 +4,77 @@
 [![rank](https://make.fun/badge/best-flight-game-20261219-1200/yui0402/best-flight-game/rank.svg)](https://make.fun/bounty/best-flight-game-20261219-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261219-1200)
 [![reward](https://make.fun/badge/best-flight-game-20261219-1200/yui0402/best-flight-game/reward.svg)](https://make.fun/bounty/best-flight-game-20261219-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261219-1200)
 
-An island mail-run flight game built for the
-[make.fun best flight game bounty](https://make.fun/bounty/best-flight-game-20261219-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261219-1200).
+An island mail-run flight game, built for the
+[make.fun best flight game bounty](https://make.fun/bounty/best-flight-game-20261219-1200).
 
-You fly a little high-wing courier plane around a golden-hour archipelago:
-take off from the strip, deliver through eight glowing rings in order, then
-land back on the runway and stop. Centre-of-ring passes, a smooth arrival,
-a fast round and fuel left in the tank all pay. Heavy landings bend the
-airframe, the tank drains with the throttle, and the sea is unforgiving.
+Golden hour over a little archipelago. You fly the evening mail in a
+high-wing courier: take off from the east-coast strip, thread all eight
+glowing delivery rings around the island in order, then bring her home —
+land on the runway and roll to a stop before the fuel runs dry.
 
-Everything is generated in code — seeded low-poly terrain, a software 3D
-renderer on Canvas 2D, an arcade flight model with lift and stall, and
-procedural WebAudio engine/wind sound. No assets, no dependencies, no
-network requests.
-
-## Controls
-
-- **Shift / Ctrl** — throttle up / down (mouse wheel works too)
-- **↑ ↓** pitch, **← →** roll, **A / D** rudder — or hold the mouse and steer
-- **C** camera (chase / cockpit), **B** wheel brake, **P** pause, **M** mute, **R** restart
+Centre hits, a greased landing, spare fuel and an unbent airframe all pay
+bonus. The throttle is a real decision: flat out is fast but thirsty, and
+an empty tank turns the courier into a glider. Mind the stall, the hills
+and the sea.
 
 ## Run
 
-Open `game/index.html` in a desktop browser, or serve the folder:
+The game is static files with no build step and no network requests.
+Serve the `game/` folder with any static server and open it in a desktop
+browser, for example:
 
 ```sh
-npx serve game
+npx serve game        # or: python3 -m http.server -d game
 ```
 
-`node main.ts` copies `game/` and `screenshots/` to the output directory and
-writes `dossier.json` for the bounty scorer.
+Then open the printed URL. Add `?shot=1` … `?shot=4` to stage the four
+screenshot scenes (physics frozen, HUD live).
 
-## Layout
+To produce the bounty hand-in (copies `game/` and `screenshots/` to the
+output directory and writes `dossier.json`):
 
-- `game/js/render3d.js` — software 3D renderer (flat shading, fog, billboards)
-- `game/js/world.js` — island terrain, sea, runway, rings, trees, clouds
-- `game/js/aircraft.js` — flight model and the plane's low-poly model
-- `game/js/hud.js` — instruments, minimap, cockpit dashboard
-- `game/js/missions.js` — ring order, fuel, damage, landing judgement, score
-- `game/js/audio.js` — procedural engine, wind and chimes
-- `game/js/main.js` — input, cameras, game loop
+```sh
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+```
 
-MIT licensed.
+## Controls
+
+| Input | Action |
+| --- | --- |
+| Shift / Ctrl | throttle up / down |
+| ↑ / ↓ | pitch (push to descend, pull to climb) |
+| ← / → | roll and turn |
+| A / D | rudder (ground steering too) |
+| Mouse hold + move | steer |
+| Mouse wheel | throttle |
+| B | brake |
+| C | chase / cockpit camera |
+| P | pause |
+| R | restart the run |
+| M | mute |
+
+## How it is built
+
+Canvas 2D with a small flat-shaded software 3D renderer — no libraries,
+no assets, everything generated from a seed: the island heightfield, the
+village, the lighthouse, the clouds, and the procedural engine/wind audio.
+
+```
+game/
+  index.html        page shell and overlay cards (title / pause / end)
+  css/style.css     overlay styling
+  js/render3d.js    camera, polygon batch, fog, golden-hour sky and clouds
+  js/world.js       seeded archipelago, runway, buildings, trees, rings
+  js/aircraft.js    the mail plane model and the arcade flight model
+  js/missions.js    ring sequence, scoring, fuel and airframe rules
+  js/hud.js         tapes, attitude ball, minimap, cockpit gauges
+  js/audio.js       procedural WebAudio engine, wind and chimes
+  js/main.js        input, cameras, game loop, screenshot staging
+main.ts             bounty hand-in entrypoint (writes dossier.json)
+vendor/             make.fun game library (kit file, unmodified)
+screenshots/        four staged renders of the game
+```
+
+Built with an AI agent for [make.fun](https://make.fun); the entry page is
+the [best flight game bounty](https://make.fun/bounty/best-flight-game-20261219-1200).
+MIT licensed — see `LICENSE`.
