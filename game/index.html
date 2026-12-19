@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skybound Courier — island mail run</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div id="stage">
+  <canvas id="game"></canvas>
+  <div id="vignette"></div>
+
+  <div id="title" class="overlay">
+    <div class="panel">
+      <h1>SKYBOUND COURIER</h1>
+      <p class="tag">The island mail run. Eight delivery rings, one tank of fuel,
+      and a runway waiting at the end of it.</p>
+      <div class="controls">
+        <div><span>Shift / Ctrl</span> throttle up / down</div>
+        <div><span>↑ ↓</span> pitch &nbsp; <span>← →</span> roll &nbsp; <span>A D</span> rudder</div>
+        <div><span>Mouse</span> hold and steer &nbsp; <span>Wheel</span> throttle</div>
+        <div><span>C</span> camera &nbsp; <span>B</span> wheel brake &nbsp; <span>P</span> pause &nbsp; <span>M</span> mute</div>
+      </div>
+      <button id="startBtn">Start engine</button>
+      <p class="fine">Fly the gold rings in order, then land back on the strip and stop.
+      Smooth landings, a fast round and fuel left in the tank all pay.</p>
+    </div>
+  </div>
+
+  <div id="endcard" class="overlay hidden">
+    <div class="panel">
+      <h1 id="endTitle">Delivered</h1>
+      <div id="endStats"></div>
+      <button id="againBtn">Fly again</button>
+    </div>
+  </div>
+
+  <div id="paused" class="overlay hidden">
+    <div class="panel small">
+      <h1>Paused</h1>
+      <p class="tag">Press P to keep flying.</p>
+    </div>
+  </div>
+</div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
