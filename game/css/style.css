@@ -1,0 +1,77 @@
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+html, body {
+  width: 100%; height: 100%; overflow: hidden;
+  background: #10131f;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  color: #f3ead8;
+}
+
+#stage { position: fixed; inset: 0; }
+
+#game { display: block; width: 100%; height: 100%; }
+
+#vignette {
+  position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(ellipse at center, transparent 62%, rgba(10, 8, 24, 0.42) 100%);
+}
+
+.overlay {
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(180deg, rgba(16, 14, 38, 0.28), rgba(16, 14, 38, 0.55));
+}
+
+.overlay.hidden { display: none; }
+
+.panel {
+  max-width: 560px; width: calc(100% - 48px);
+  padding: 34px 40px 30px;
+  background: rgba(18, 20, 38, 0.82);
+  border: 1px solid rgba(255, 196, 110, 0.35);
+  border-radius: 14px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  text-align: center;
+  backdrop-filter: blur(6px);
+}
+
+.panel.small { max-width: 340px; }
+
+.panel h1 {
+  font-size: 40px; letter-spacing: 0.14em; font-weight: 800;
+  color: #ffc46e;
+  text-shadow: 0 2px 18px rgba(255, 150, 60, 0.35);
+}
+
+.panel .tag { margin: 14px 0 20px; font-size: 16px; line-height: 1.55; color: #e8ddc8; }
+
+.controls {
+  display: grid; gap: 8px; margin: 0 auto 22px;
+  font-size: 14px; color: #cfc4ae; text-align: left; width: fit-content;
+}
+
+.controls span {
+  display: inline-block; min-width: 74px; text-align: center;
+  padding: 2px 8px; margin-right: 8px;
+  background: rgba(255, 196, 110, 0.14);
+  border: 1px solid rgba(255, 196, 110, 0.4);
+  border-radius: 6px; color: #ffd9a0; font-weight: 600;
+}
+
+button {
+  font: inherit; font-size: 18px; font-weight: 700; letter-spacing: 0.04em;
+  padding: 13px 42px; border: 0; border-radius: 999px; cursor: pointer;
+  color: #2a1a08;
+  background: linear-gradient(180deg, #ffd9a0, #ffab4a);
+  box-shadow: 0 8px 24px rgba(255, 150, 60, 0.4);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+button:hover { transform: translateY(-1px); box-shadow: 0 12px 30px rgba(255, 150, 60, 0.5); }
+button:active { transform: translateY(1px); }
+
+.panel .fine { margin-top: 18px; font-size: 13px; line-height: 1.5; color: #a99e86; }
+
+#endStats { margin: 18px 0 24px; font-size: 16px; line-height: 1.9; color: #e8ddc8; }
+#endStats b { color: #ffc46e; }
+#endStats .total { font-size: 26px; font-weight: 800; color: #ffd9a0; }
