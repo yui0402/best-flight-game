@@ -1,77 +1,167 @@
-* { margin: 0; padding: 0; box-sizing: border-box; }
+/* Skybound Courier — page chrome and overlay cards.
+   The game itself is drawn on the canvas; the DOM only carries the
+   title / pause / end cards so text stays crisp at any size. */
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
 
 html, body {
-  width: 100%; height: 100%; overflow: hidden;
-  background: #10131f;
-  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-  color: #f3ead8;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #1b2a44;
+  font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  color: #f6ecd9;
 }
 
-#stage { position: fixed; inset: 0; }
-
-#game { display: block; width: 100%; height: 100%; }
-
-#vignette {
-  position: absolute; inset: 0; pointer-events: none;
-  background: radial-gradient(ellipse at center, transparent 62%, rgba(10, 8, 24, 0.42) 100%);
+#game {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: crosshair;
 }
 
 .overlay {
-  position: absolute; inset: 0;
-  display: flex; align-items: center; justify-content: center;
-  background: linear-gradient(180deg, rgba(16, 14, 38, 0.28), rgba(16, 14, 38, 0.55));
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(ellipse at 50% 42%, rgba(20, 26, 44, 0.14), rgba(10, 14, 28, 0.50) 78%);
+  z-index: 10;
 }
 
 .overlay.hidden { display: none; }
 
-.panel {
-  max-width: 560px; width: calc(100% - 48px);
-  padding: 34px 40px 30px;
-  background: rgba(18, 20, 38, 0.82);
-  border: 1px solid rgba(255, 196, 110, 0.35);
-  border-radius: 14px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+.card {
+  max-width: 620px;
+  width: calc(100% - 48px);
+  padding: 34px 42px 28px;
   text-align: center;
-  backdrop-filter: blur(6px);
+  background: linear-gradient(165deg, rgba(24, 34, 58, 0.92), rgba(43, 32, 38, 0.92));
+  border: 1px solid rgba(255, 196, 120, 0.45);
+  border-radius: 14px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 226, 180, 0.25);
 }
 
-.panel.small { max-width: 340px; }
+.card.small { max-width: 380px; }
 
-.panel h1 {
-  font-size: 40px; letter-spacing: 0.14em; font-weight: 800;
-  color: #ffc46e;
-  text-shadow: 0 2px 18px rgba(255, 150, 60, 0.35);
+.kicker {
+  font-size: 11px;
+  letter-spacing: 0.34em;
+  color: #ffbe78;
+  margin-bottom: 10px;
 }
 
-.panel .tag { margin: 14px 0 20px; font-size: 16px; line-height: 1.55; color: #e8ddc8; }
+h1 {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 52px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #fff3dd;
+  text-shadow: 0 3px 18px rgba(255, 150, 60, 0.35);
+  margin-bottom: 14px;
+}
+
+h2 {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 36px;
+  color: #fff3dd;
+  margin-bottom: 10px;
+}
+
+.brief {
+  font-size: 15px;
+  line-height: 1.55;
+  color: #e9dcc2;
+  margin-bottom: 20px;
+}
+
+.brief strong { color: #ffd28f; }
 
 .controls {
-  display: grid; gap: 8px; margin: 0 auto 22px;
-  font-size: 14px; color: #cfc4ae; text-align: left; width: fit-content;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px 22px;
+  text-align: left;
+  font-size: 13px;
+  color: #cfc4ab;
+  margin: 0 auto 24px;
+  max-width: 520px;
 }
 
 .controls span {
-  display: inline-block; min-width: 74px; text-align: center;
-  padding: 2px 8px; margin-right: 8px;
-  background: rgba(255, 196, 110, 0.14);
-  border: 1px solid rgba(255, 196, 110, 0.4);
-  border-radius: 6px; color: #ffd9a0; font-weight: 600;
+  display: inline-block;
+  min-width: 76px;
+  white-space: nowrap;
+  font-weight: 700;
+  color: #ffe1ae;
 }
 
 button {
-  font: inherit; font-size: 18px; font-weight: 700; letter-spacing: 0.04em;
-  padding: 13px 42px; border: 0; border-radius: 999px; cursor: pointer;
+  font: inherit;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
   color: #2a1a08;
-  background: linear-gradient(180deg, #ffd9a0, #ffab4a);
-  box-shadow: 0 8px 24px rgba(255, 150, 60, 0.4);
+  background: linear-gradient(180deg, #ffd28f, #f59b4c);
+  border: none;
+  border-radius: 999px;
+  padding: 13px 38px;
+  cursor: pointer;
+  box-shadow: 0 6px 22px rgba(245, 155, 76, 0.45);
   transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
 
-button:hover { transform: translateY(-1px); box-shadow: 0 12px 30px rgba(255, 150, 60, 0.5); }
+button:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 9px 26px rgba(245, 155, 76, 0.6);
+}
+
 button:active { transform: translateY(1px); }
 
-.panel .fine { margin-top: 18px; font-size: 13px; line-height: 1.5; color: #a99e86; }
+.hint {
+  margin-top: 13px;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: #a99c80;
+}
 
-#endStats { margin: 18px 0 24px; font-size: 16px; line-height: 1.9; color: #e8ddc8; }
-#endStats b { color: #ffc46e; }
-#endStats .total { font-size: 26px; font-weight: 800; color: #ffd9a0; }
+#endStats {
+  margin: 6px auto 22px;
+  max-width: 420px;
+  font-size: 15px;
+}
+
+#endStats table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+#endStats td {
+  padding: 5px 4px;
+  border-bottom: 1px dashed rgba(255, 210, 150, 0.22);
+  color: #e9dcc2;
+  text-align: left;
+}
+
+#endStats td:last-child {
+  text-align: right;
+  font-weight: 700;
+  color: #ffd28f;
+}
+
+#endStats .total td {
+  border-bottom: none;
+  padding-top: 10px;
+  font-size: 19px;
+  color: #fff3dd;
+}
+
+#endStats .grade {
+  font-family: Georgia, serif;
+  font-size: 44px;
+  color: #ffd28f;
+  line-height: 1.1;
+}
