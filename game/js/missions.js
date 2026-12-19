@@ -1,155 +1,213 @@
-// missions.js — the mail run itself: ring order and pass detection, fuel
-// burn, airframe damage, landing judgement and the score.
+// missions.js — the mail run itself: ring sequence, scoring, fuel and
+// airframe bookkeeping, and the win/lose conditions.
+//
+// A run: take off, thread the eight rings in order, land on the strip and
+// stop. The score rewards centre hits, a gentle arrival, and bringing
+// home spare fuel and an unbent aeroplane. Fuel burn makes the throttle
+// a real decision: flat out is fast but thirsty, and an empty tank turns
+// the courier into a glider whether she likes it or not.
 
-import { heightAt, onRunway, RINGS } from './world.js';
+import { RINGS, RING_RADIUS, RUNWAY } from './world.js';
+import { clamp } from './render3d.js';
+
+export const FUEL_CAPACITY = 100;
+const FUEL_BURN_FULL = 100 / 210;   // ~3.5 minutes flat out, longer throttled back
 
 export function createMission() {
   return {
-    nextRing: 0,
+    phase: 'ready',          // ready | flying | done
+    ringIndex: 0,            // next ring to thread
+    ringsPassed: 0,
+    centreHits: 0,
     score: 0,
-    fuel: 1,
-    damage: 0,
+    fuel: FUEL_CAPACITY,
+    damage: 0,               // 0 pristine .. 100 wrecked
     elapsed: 0,
-    started: false,     // wheels left the ground at least once
-    finished: false,
-    failed: false,
-    failReason: '',
-    message: '',
-    messageUntil: 0,
-    ringScores: [],
-    landingScore: 0,
-    prevSide: null,     // signed distance to the next ring's plane, last frame
-    stallBeepAt: 0,
+    started: false,          // timer running (first liftoff)
+    landedKind: null,
+    bestLandingSink: null,
+    outcome: null,           // { title, detail, grade } when done
+    message: null,           // { text, sub, until } centre-screen flash
+    log: [],                 // scoring lines for the end card
   };
 }
 
-function say(m, text, time, hold = 2.6) {
-  m.message = text;
-  m.messageUntil = time + hold;
+function flash(mission, text, sub, now, seconds = 2.6) {
+  mission.message = { text, sub: sub || '', until: now + seconds };
 }
 
-// Returns event strings for the caller to sound: 'ring', 'crash', 'landed',
-// 'finished', 'fuel-empty'...
-export function stepMission(m, plane, dt, time) {
-  const events = [];
-  if (m.finished || m.failed) return events;
-  if (!plane.onGround) m.started = true;
-  if (m.started) m.elapsed += dt;
+function addScore(mission, label, points) {
+  mission.score += points;
+  mission.log.push({ label, points });
+}
 
-  // Fuel burn follows the throttle; an empty tank stops the engine.
-  if (m.fuel > 0) {
-    m.fuel = Math.max(0, m.fuel - dt * (0.0006 + plane.throttle * 0.0038));
-    if (m.fuel === 0) {
-      say(m, 'Tank dry — glide her home', time, 3.4);
-      events.push('fuel-empty');
+// Called every physics step with the plane's previous and new positions.
+export function updateMission(mission, plane, prevPos, dt, now) {
+  if (mission.phase === 'done') return;
+  if (mission.started) mission.elapsed += dt;
+
+  // Fuel burn follows the throttle (and a little idle sip).
+  if (plane.throttle > 0.02 && mission.fuel > 0) {
+    const burn = FUEL_BURN_FULL * (0.16 + 0.84 * plane.throttle * plane.throttle) * dt;
+    const wasDry = mission.fuel <= 0;
+    mission.fuel = Math.max(0, mission.fuel - burn);
+    if (!wasDry && mission.fuel <= 0 && !plane.onGround) {
+      flash(mission, 'TANK DRY', 'You are a glider now — pick a field', now, 3.4);
+    } else if (mission.fuel < 18 && mission.fuel + burn >= 18) {
+      flash(mission, 'FUEL LOW', 'Head for home', now, 3);
     }
   }
 
-  // Ring pass: crossing the ring's plane inside its radius, either way.
-  if (m.nextRing < RINGS.length) {
-    const ring = RINGS[m.nextRing];
-    const fwd = [-Math.sin(ring.yaw), 0, -Math.cos(ring.yaw)];
-    const rel = [
-      plane.pos[0] - ring.pos[0],
-      plane.pos[1] - ring.pos[1],
-      plane.pos[2] - ring.pos[2],
-    ];
-    const side = rel[0] * fwd[0] + rel[2] * fwd[2];
-    if (m.prevSide !== null && Math.sign(side) !== Math.sign(m.prevSide) && side !== 0) {
-      const radial = Math.hypot(rel[0] - fwd[0] * side, rel[1], rel[2] - fwd[2] * side);
-      if (radial < ring.radius) {
-        const centreBonus = Math.round(200 * Math.max(0, 1 - radial / ring.radius));
-        const gained = 300 + centreBonus;
-        m.score += gained;
-        m.ringScores.push(gained);
-        m.nextRing += 1;
-        m.prevSide = null;
-        say(m, m.nextRing >= RINGS.length
-          ? `Last ring +${gained} — bring her home`
-          : `Ring ${m.nextRing} delivered +${gained}`, time);
-        events.push('ring');
+  // Ring threading: did the segment prevPos -> pos cross the ring plane
+  // inside the hoop?
+  if (mission.ringIndex < RINGS.length && !plane.onGround) {
+    const ring = RINGS[mission.ringIndex];
+    const n = ring.normal;
+    const dPrev = (prevPos[0] - ring.pos[0]) * n[0]
+      + (prevPos[1] - ring.pos[1]) * n[1]
+      + (prevPos[2] - ring.pos[2]) * n[2];
+    const dNow = (plane.pos[0] - ring.pos[0]) * n[0]
+      + (plane.pos[1] - ring.pos[1]) * n[1]
+      + (plane.pos[2] - ring.pos[2]) * n[2];
+    if (dPrev < 0 && dNow >= 0) {
+      const t = dPrev / (dPrev - dNow);
+      const cx = prevPos[0] + (plane.pos[0] - prevPos[0]) * t;
+      const cy = prevPos[1] + (plane.pos[1] - prevPos[1]) * t;
+      const cz = prevPos[2] + (plane.pos[2] - prevPos[2]) * t;
+      const offCentre = Math.hypot(cx - ring.pos[0], cy - ring.pos[1], cz - ring.pos[2]);
+      if (offCentre <= RING_RADIUS) {
+        const centreBonus = Math.round(500 * Math.max(0, 1 - offCentre / RING_RADIUS));
+        const points = 1000 + centreBonus;
+        mission.ringsPassed++;
+        if (offCentre < RING_RADIUS * 0.34) mission.centreHits++;
+        addScore(mission, `Ring ${mission.ringIndex + 1} delivered`, points);
+        mission.ringIndex++;
+        if (mission.ringIndex >= RINGS.length) {
+          flash(mission, 'ALL MAIL DELIVERED', 'Bring her home — land on the strip and stop', now, 3.6);
+        } else {
+          flash(mission,
+            centreBonus > 330 ? 'CENTRE HIT' : 'DELIVERED',
+            `+${points} · ring ${mission.ringIndex + 1} of ${RINGS.length} is lit`,
+            now, 2.2);
+        }
+        return 'ring';
       }
     }
-    if (m.nextRing < RINGS.length && RINGS[m.nextRing] === ring) m.prevSide = side;
   }
+  return null;
+}
 
-  // Touchdown judgement.
-  const td = plane.touchdown;
-  if (td && m.started) {
-    const hard = td.sink > 4.6 || td.bank > 0.5 || td.pitch < -0.32;
-    const rough = td.sink > 2.6 || td.bank > 0.3;
-    if (td.overWater) {
-      m.failed = true;
-      m.failReason = 'Ditched in the sea';
-      events.push('crash');
-    } else if (hard && !td.onStrip) {
-      m.failed = true;
-      m.failReason = 'Came down hard off the strip';
-      events.push('crash');
-    } else if (td.sink > 6.5) {
-      m.failed = true;
-      m.failReason = 'Arrived too fast, straight down';
-      events.push('crash');
-    } else {
-      if (rough) {
-        m.damage = Math.min(1, m.damage + 0.34);
-        say(m, 'Heavy arrival — airframe bent', time);
-        events.push('thump-hard');
-      } else if (td.onStrip && m.nextRing >= RINGS.length) {
-        say(m, 'Touchdown — roll her to a stop', time);
-        events.push('thump');
+// React to flight-model events; returns 'chime' | 'thud' | 'crash' | null
+// so main can play the right sound.
+export function handleEvent(mission, plane, event, now) {
+  if (mission.phase === 'done') return null;
+  switch (event.type) {
+    case 'liftoff':
+      if (!mission.started) {
+        mission.started = true;
+        mission.phase = 'flying';
+        flash(mission, 'AIRBORNE', 'Follow the gold ring', now, 2.4);
+      }
+      return null;
+    case 'touchdown': {
+      mission.landedKind = event.kind;
+      if (mission.bestLandingSink === null || event.sink < mission.bestLandingSink) {
+        mission.bestLandingSink = event.sink;
+      }
+      // Damage from firm arrivals; the strip is kinder than a field.
+      let hurt = 0;
+      if (event.sink > 3.4) hurt = (event.sink - 3.4) * 9;
+      if (event.kind === 'land' && event.speed > 26) hurt += (event.speed - 26) * 0.9;
+      if (hurt > 0) {
+        mission.damage = clamp(mission.damage + hurt, 0, 100);
+        flash(mission, 'HEAVY ARRIVAL',
+          `Airframe ${Math.round(100 - mission.damage)}% — be gentle`, now, 2.6);
+      } else if (mission.started && event.sink < 1.6 && event.kind === 'runway') {
+        flash(mission, 'GREASED IT', 'Barely a whisper', now, 2.2);
+      }
+      if (mission.damage >= 100) {
+        finish(mission, false, 'Wrecked', 'The airframe gave up. The mail is damp but readable.');
+        return 'crash';
+      }
+      return 'thud';
+    }
+    case 'crash':
+      mission.damage = 100;
+      finish(mission, false,
+        event.ditched ? 'Ditched' : 'Crashed',
+        `${event.reason}. ${mission.ringsPassed} of ${RINGS.length} rings delivered.`);
+      return 'crash';
+    case 'stopped': {
+      if (!mission.started) return null;
+      const allRings = mission.ringIndex >= RINGS.length;
+      const onStrip = mission.landedKind === 'runway'
+        && Math.abs(plane.pos[0] - RUNWAY.cx) <= RUNWAY.width / 2 + 4
+        && Math.abs(plane.pos[2] - RUNWAY.cz) <= RUNWAY.length / 2 + 6;
+      if (allRings && onStrip) {
+        const sink = mission.bestLandingSink ?? 3;
+        const landingBonus = Math.round(clamp(1200 - sink * 190, 150, 1200));
+        const timeBonus = Math.round(clamp(1500 - mission.elapsed * 4.2, 0, 1500));
+        const fuelBonus = Math.round(mission.fuel * 9);
+        const airframeBonus = Math.round((100 - mission.damage) * 8);
+        addScore(mission, 'Landing quality', landingBonus);
+        addScore(mission, 'Time bonus', timeBonus);
+        addScore(mission, 'Fuel remaining', fuelBonus);
+        addScore(mission, 'Airframe condition', airframeBonus);
+        finish(mission, true, 'Delivered',
+          'Eight rings threaded and the courier home before dark.');
+      } else if (onStrip) {
+        finish(mission, false, 'Home early',
+          `${mission.ringsPassed} of ${RINGS.length} rings delivered — the rest of the mail is still aboard.`);
       } else {
-        events.push('thump');
+        finish(mission, false, 'Down in a field',
+          mission.fuel <= 0
+            ? 'Out of fuel and out of options, but down in one piece.'
+            : 'Down safely, just not on the strip.');
       }
-      if (m.damage >= 1) {
-        m.failed = true;
-        m.failReason = 'The airframe gave up';
-        events.push('crash');
-      }
+      return null;
     }
+    default:
+      return null;
   }
-  if (plane.crashed && !m.failed) {
-    m.failed = true;
-    m.failReason = plane.ditched ? 'Ditched in the sea' : 'Crashed';
-    events.push('crash');
-  }
-
-  // Scraping terrain at speed chews the airframe.
-  if (!plane.onGround && m.started) {
-    const agl = plane.pos[1] - heightAt(plane.pos[0], plane.pos[2]);
-    if (agl < 2.2 && plane.airspeed > 30) {
-      m.damage = Math.min(1, m.damage + dt * 0.5);
-      if (m.damage >= 1) {
-        m.failed = true;
-        m.failReason = 'Tore her apart on the hillside';
-        events.push('crash');
-      }
-    }
-  }
-
-  // Finished: all rings, stopped on the strip.
-  if (m.nextRing >= RINGS.length && plane.onGround && m.started &&
-      onRunway(plane.pos[0], plane.pos[2], 6) &&
-      Math.hypot(plane.vel[0], plane.vel[2]) < 1.2) {
-    const timeBonus = Math.max(0, Math.round(900 - m.elapsed * 1.6));
-    const fuelBonus = Math.round(m.fuel * 600);
-    const careBonus = Math.round((1 - m.damage) * 400);
-    m.landingScore = 500 + timeBonus + fuelBonus + careBonus;
-    m.score += m.landingScore;
-    m.finished = true;
-    events.push('finished');
-  }
-  return events;
 }
 
-export function missionSummary(m) {
-  const mins = Math.floor(m.elapsed / 60);
-  const secs = Math.floor(m.elapsed % 60);
+function finish(mission, success, title, detail) {
+  mission.phase = 'done';
+  const s = mission.score;
+  const grade = !success ? '—'
+    : s >= 12500 ? 'S'
+    : s >= 10800 ? 'A'
+    : s >= 9200 ? 'B'
+    : s >= 7600 ? 'C' : 'D';
+  mission.outcome = { success, title, detail, grade };
+}
+
+// What the HUD should tell the pilot to do next.
+export function objectiveText(mission, plane) {
+  if (mission.phase === 'done') return '';
+  if (!mission.started) {
+    return plane.speed > 4
+      ? 'Keep her straight — rotate at 60 knots'
+      : 'Throttle up with Shift, roll down the strip';
+  }
+  if (mission.ringIndex < RINGS.length) {
+    return `Deliver ring ${mission.ringIndex + 1} of ${RINGS.length}`;
+  }
+  return plane.onGround ? 'Roll to a stop on the strip' : 'Land on the strip and stop';
+}
+
+// Bearing/distance to the current target (next ring, else the runway).
+export function targetInfo(mission, plane) {
+  const target = mission.ringIndex < RINGS.length
+    ? RINGS[mission.ringIndex].pos
+    : [RUNWAY.cx, RUNWAY.elev + 6, RUNWAY.cz];
+  const dx = target[0] - plane.pos[0];
+  const dy = target[1] - plane.pos[1];
+  const dz = target[2] - plane.pos[2];
   return {
-    rings: `${Math.min(m.nextRing, RINGS.length)} of ${RINGS.length} rings`,
-    time: `${mins}:${String(secs).padStart(2, '0')}`,
-    fuelLeft: `${Math.round(m.fuel * 100)}% fuel left`,
-    airframe: `${Math.round((1 - m.damage) * 100)}% airframe`,
-    score: m.score,
+    pos: target,
+    dist: Math.hypot(dx, dy, dz),
+    bearing: Math.atan2(dx, -dz),
+    isRing: mission.ringIndex < RINGS.length,
   };
 }

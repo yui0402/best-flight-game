@@ -1,267 +1,384 @@
-// aircraft.js — the courier plane: an arcade flight model with throttle,
-// lift, stall and ground handling, plus its low-poly model (fuselage, high
-// wing, struts, spinning prop) drawn into the software renderer.
+// aircraft.js — the little mail plane: its low-poly model and the arcade
+// flight model that flies it.
+//
+// The model is built from flat-shaded facets in local space (x right,
+// y up, z toward the tail, nose at -z) and transformed by the plane's
+// attitude each frame. The flight model is deliberately forgiving but
+// keeps the disciplines that make flying feel like flying: throttle
+// against drag and gravity, lift that fades into a stall, turns that
+// come from bank, and arrivals judged by sink rate.
 
-import { add, cross, dot, norm, scale, shade } from './render3d.js';
-import { heightAt, onRunway, RUNWAY } from './world.js';
+import { attitudeBasis, clamp, lerp, DEG } from './render3d.js';
+import { groundInfo, START } from './world.js';
 
-const G = 9.81;
-export const GEAR_Y = 1.55; // fuselage centre height above ground on gear
+export const GEAR_DROP = 1.38;      // fuselage centre height above ground
+export const STALL_SPEED = 25;      // m/s
+export const ROTATE_SPEED = 30.5;   // m/s
+
+const CREAM = [246, 236, 214];
+const RED = [196, 52, 44];
+const DARK = [44, 46, 52];
+const GLASS = [70, 128, 152];
+const TYRE = [30, 30, 34];
 
 export function createPlane() {
   return {
-    pos: [RUNWAY.start[0], RUNWAY.y + GEAR_Y, RUNWAY.start[2]],
-    vel: [0, 0, 0],
-    yaw: 0, pitch: 0, roll: 0,
-    throttle: 0, rpm: 0.12,
-    onGround: true, crashed: false, ditched: false,
-    propAngle: 0, buffet: 0, sinkRate: 0, airspeed: 0,
-    touchdown: null, // {sink, speed, onStrip} set on the frame of contact
+    pos: [START.x, START.y + GEAR_DROP, START.z],
+    heading: START.heading,
+    pitch: 0,
+    roll: 0,
+    speed: 0,              // m/s along the flight path
+    throttle: 0,
+    rpm: 0,                // lagged throttle, for prop and audio
+    onGround: true,
+    groundKind: 'runway',
+    vy: 0,
+    stalled: false,
+    propAngle: 0,
+    airborneTime: 0,
+    hasFlown: false,
   };
 }
 
-export function planeBasis(p) {
-  const cy = Math.cos(p.yaw), sy = Math.sin(p.yaw);
-  const cp = Math.cos(p.pitch), sp = Math.sin(p.pitch);
-  const cr = Math.cos(p.roll), sr = Math.sin(p.roll);
-  const fwd = [-sy * cp, sp, -cy * cp];
-  const r0 = [cy, 0, -sy];
-  const u0 = cross(r0, fwd);
-  const right = add(scale(r0, cr), scale(u0, sr));
-  const up = add(scale(u0, cr), scale(r0, -sr));
-  return { fwd, right, up };
+export function planeBasis(plane) {
+  return attitudeBasis(plane.heading, plane.pitch, plane.roll);
 }
 
-export function headingDeg(p) {
-  return ((-p.yaw * 180) / Math.PI % 360 + 360) % 360;
-}
+// --- flight model -------------------------------------------------------------
+//
+// input: { pitch, roll, rudder } each -1..1 (pitch + = nose up command,
+// roll + = roll right), throttleRate -1..1, brake bool.
+// env:   { power } 0..1 engine health/fuel factor, { wind: [wx, wz] }
+// Returns a list of events: liftoff, touchdown {sink, kind, speed},
+// crash {reason}, stopped.
 
-// input: {pitch -1..1 (up positive), roll -1..1 (right positive), rudder,
-//         throttleDelta, brake}  env: {wind: [x,y,z]}
-export function stepPlane(p, input, dt, env) {
-  if (p.crashed) return;
-  p.touchdown = null;
-  p.throttle = Math.max(0, Math.min(1, p.throttle + input.throttleDelta * dt));
-  p.rpm += ((0.12 + p.throttle * 0.88) - p.rpm) * Math.min(1, dt * 1.6);
-  p.propAngle += dt * (6 + p.rpm * 95);
+export function stepPlane(plane, input, dt, env) {
+  const events = [];
+  const power = env.power;
+  plane.throttle = clamp(plane.throttle + input.throttleRate * 0.7 * dt, 0, 1);
+  plane.rpm = lerp(plane.rpm, plane.throttle * power, 1 - Math.exp(-dt * 2.6));
+  plane.propAngle += plane.rpm * 95 * dt;
 
-  const { fwd, right, up } = planeBasis(p);
-  const airVel = [p.vel[0] - env.wind[0], p.vel[1] - env.wind[1], p.vel[2] - env.wind[2]];
-  const speed = Math.hypot(...airVel);
-  p.airspeed = speed;
-  const groundY = Math.max(heightAt(p.pos[0], p.pos[2]), -2);
-  const wasGround = p.onGround;
+  const thrust = power * plane.throttle * 11.3 * Math.max(0, 1 - plane.speed / 98);
+  const drag = 0.00132 * plane.speed * plane.speed + 0.011 * plane.speed;
+  const authority = clamp(plane.speed / 40, 0.3, 1);
 
-  // --- attitude control ---
-  const authority = Math.min(1, speed / 30) * (p.onGround ? 0.25 : 1);
-  const stallFactor = speed < 24 && !p.onGround ? Math.max(0.15, speed / 24) : 1;
-  p.buffet = (!p.onGround && speed < 26) ? (26 - speed) / 26 : 0;
-  if (!p.onGround || speed > 26) {
-    p.pitch += input.pitch * 0.85 * authority * stallFactor * dt;
-  }
-  if (p.buffet > 0.25) p.pitch -= p.buffet * 0.5 * dt; // nose drops in the stall
-  p.pitch = Math.max(-1.15, Math.min(1.05, p.pitch));
-  if (!p.onGround) {
-    p.roll += input.roll * 1.9 * authority * dt;
-    p.roll += (-p.roll * 0.35 + input.rudder * 0.12) * dt; // gentle spiral stability
-    p.roll = Math.max(-2.4, Math.min(2.4, p.roll));
-    // Coordinated turn from bank, plus rudder.
-    const turn = (G * Math.tan(Math.max(-1.2, Math.min(1.2, p.roll)))) / Math.max(18, speed);
-    p.yaw -= (turn + input.rudder * 0.22 * authority) * dt;
+  if (!plane.onGround) {
+    plane.airborneTime += dt;
+    // Attitude control.
+    plane.pitch += input.pitch * 0.82 * authority * dt;
+    if (Math.abs(input.pitch) < 0.05) {
+      plane.pitch = lerp(plane.pitch, 0.015, 1 - Math.exp(-dt * 0.35));
+    }
+    plane.pitch = clamp(plane.pitch, -0.66, 0.52);
+    plane.roll += input.roll * 1.85 * authority * dt;
+    if (Math.abs(input.roll) < 0.05) {
+      plane.roll = lerp(plane.roll, 0, 1 - Math.exp(-dt * 0.5));
+    }
+    plane.roll = clamp(plane.roll, -1.18, 1.18);
+    // Bank makes the turn; rudder trims it.
+    const turnRate = (9.81 * Math.tan(plane.roll)) / Math.max(plane.speed, 21);
+    plane.heading += (turnRate + input.rudder * 0.055) * dt;
+
+    // Speed: thrust against drag, gravity along the flight path, and the
+    // extra drag of a steep turn.
+    const turnDrag = (1 / Math.max(0.45, Math.cos(plane.roll)) - 1) * 1.35;
+    plane.speed += (thrust - drag - turnDrag - 9.81 * Math.sin(plane.pitch)) * dt;
+    plane.speed = clamp(plane.speed, 6, 86);
+
+    // Flight path sits a little below the nose; the gap widens as lift
+    // fades, and below stall speed the wing gives up and she sinks.
+    const alpha = clamp((36 - plane.speed) * 0.0055, 0, 0.17);
+    const pathAngle = plane.pitch - alpha;
+    let vy = plane.speed * Math.sin(pathAngle);
+    if (plane.speed < 30) vy -= (30 - plane.speed) * 0.14; // lift fading
+    plane.stalled = plane.speed < STALL_SPEED + 2.5;
+    if (plane.speed < STALL_SPEED) {
+      vy -= (STALL_SPEED - plane.speed) * 0.5;
+      plane.pitch = Math.max(-0.34, plane.pitch - dt * 0.55); // nose drops
+    }
+    plane.vy = vy;
+
+    const horiz = plane.speed * Math.cos(pathAngle);
+    plane.pos[0] += (Math.sin(plane.heading) * horiz + env.wind[0]) * dt;
+    plane.pos[2] += (-Math.cos(plane.heading) * horiz + env.wind[1]) * dt;
+    plane.pos[1] += vy * dt;
+
+    // Ground contact.
+    const ground = groundInfo(plane.pos[0], plane.pos[2]);
+    const gearY = plane.pos[1] - GEAR_DROP;
+    if (gearY <= ground.y) {
+      const penetration = ground.y - gearY;
+      const sink = -vy;
+      plane.pos[1] = ground.y + GEAR_DROP;
+      if (ground.kind === 'sea') {
+        events.push({
+          type: 'crash',
+          reason: plane.speed > 15 || sink > 3.2 ? 'Ditched hard in the sea' : 'Ditched in the sea',
+          ditched: true,
+        });
+        plane.onGround = true;
+        plane.groundKind = 'sea';
+      } else if (sink > 7.6 || penetration > 2.6) {
+        events.push({
+          type: 'crash',
+          reason: penetration > 2.6 ? 'Flew into the hillside' : 'Arrived far too hard',
+        });
+        plane.onGround = true;
+        plane.groundKind = ground.kind;
+      } else {
+        plane.onGround = true;
+        plane.groundKind = ground.kind;
+        plane.vy = 0;
+        events.push({ type: 'touchdown', sink, kind: ground.kind, speed: plane.speed });
+      }
+    }
   } else {
-    p.roll += (0 - p.roll) * Math.min(1, dt * 6);
-    if (speed < 27) p.pitch += (0.02 - p.pitch) * Math.min(1, dt * 5);
-    // Nosewheel steering fades as the rudder takes over.
-    const steer = input.rudder * 0.55 * Math.min(1, speed / 9) * Math.max(0, 1 - speed / 42);
-    p.yaw -= steer * dt;
-    p.yaw -= input.rudder * 0.1 * authority * dt;
-  }
-
-  // --- forces ---
-  const accel = [0, -G, 0];
-  const thrust = p.throttle * 5.6;
-  for (let i = 0; i < 3; i++) accel[i] += fwd[i] * thrust;
-  const dragK = 0.00105 + (p.onGround ? 0 : 0.00035 * Math.abs(Math.sin(p.roll)));
-  for (let i = 0; i < 3; i++) accel[i] -= airVel[i] * speed * dragK;
-  // Lift along the wing's up axis; fades with angle of attack past the stall.
-  if (speed > 1) {
-    const cosAoa = Math.max(-1, Math.min(1, dot(airVel, fwd) / speed));
-    const aoa = Math.acos(cosAoa);
-    const liftCurve = aoa < 0.28 ? 1 : Math.max(0.25, 1 - (aoa - 0.28) * 2.4);
-    const lift = Math.min(G * 2.1, 0.0086 * speed * speed) * liftCurve;
-    for (let i = 0; i < 3; i++) accel[i] += up[i] * lift;
-    // Weathercock: bleed off sideways slip so the nose follows the path.
-    const slip = dot(airVel, right);
-    for (let i = 0; i < 3; i++) accel[i] -= right[i] * slip * Math.min(2.2, speed * 0.05);
-  }
-  for (let i = 0; i < 3; i++) p.vel[i] += accel[i] * dt;
-  for (let i = 0; i < 3; i++) p.pos[i] += p.vel[i] * dt;
-  p.sinkRate = -p.vel[1];
-
-  // --- ground contact ---
-  const floorY = groundY + GEAR_Y;
-  if (p.pos[1] <= floorY) {
-    const sink = -p.vel[1];
-    const overWater = heightAt(p.pos[0], p.pos[2]) < 0.4;
-    if (!wasGround) {
-      p.touchdown = {
-        sink, speed, onStrip: onRunway(p.pos[0], p.pos[2], 4),
-        bank: Math.abs(p.roll), pitch: p.pitch, overWater,
-      };
+    // Rolling on the ground.
+    plane.stalled = false;
+    plane.vy = 0;
+    plane.pitch = lerp(plane.pitch, 0, 1 - Math.exp(-dt * 3.2));
+    plane.roll = lerp(plane.roll, 0, 1 - Math.exp(-dt * 3.2));
+    const rolling = plane.groundKind === 'runway' ? 0.5 : 2.3;
+    let accel = thrust * 0.94 - drag - rolling;
+    if (input.brake) accel -= 4.6;
+    plane.speed = Math.max(0, plane.speed + accel * dt);
+    if (plane.speed < 0.12 && plane.throttle < 0.08) {
+      if (plane.speed !== 0) events.push({ type: 'stopped' });
+      plane.speed = 0;
     }
-    p.pos[1] = floorY;
-    if (p.vel[1] < 0) p.vel[1] = 0;
-    p.onGround = true;
-    // Rolling resistance and brakes; keep her straight on the strip.
-    const roll = Math.hypot(p.vel[0], p.vel[2]);
-    if (roll > 0) {
-      const decel = (input.brake ? 4.4 : 0.55) + roll * 0.012;
-      const k = Math.max(0, roll - decel * dt) / roll;
-      p.vel[0] *= k; p.vel[2] *= k;
+    // Nose-wheel steering, stronger with speed.
+    const steer = clamp(plane.speed / 10, 0, 1);
+    plane.heading += (input.rudder * 0.52 + input.roll * 0.20) * steer * dt;
+    plane.pos[0] += Math.sin(plane.heading) * plane.speed * dt;
+    plane.pos[2] += -Math.cos(plane.heading) * plane.speed * dt;
+
+    const ground = groundInfo(plane.pos[0], plane.pos[2]);
+    plane.groundKind = ground.kind;
+    const targetY = ground.y + GEAR_DROP;
+    if (ground.kind === 'sea') {
+      events.push({ type: 'crash', reason: 'Rolled into the sea', ditched: true });
+    } else if (targetY < plane.pos[1] - 2.2 && plane.speed > 12) {
+      // Rolled off the bench edge fast enough to be flying (or falling).
+      plane.onGround = false;
+      plane.pitch = Math.max(plane.pitch, -0.04);
+      events.push({ type: 'liftoff' });
+    } else {
+      // Follow bumps, but a fast arrival into rising rough ground hurts.
+      if (targetY - plane.pos[1] > 1.1 && plane.speed > 26 && ground.kind !== 'runway') {
+        events.push({ type: 'crash', reason: 'Hit rising ground at speed' });
+      }
+      plane.pos[1] = lerp(plane.pos[1], targetY, 1 - Math.exp(-dt * 14));
+      if (Math.abs(targetY - plane.pos[1]) < 0.02) plane.pos[1] = targetY;
     }
-    // Align velocity with the nose while rolling (tyres grip).
-    const fwdGround = norm([fwd[0], 0, fwd[2]]);
-    const along = p.vel[0] * fwdGround[0] + p.vel[2] * fwdGround[2];
-    const grip = Math.min(1, dt * 3.2);
-    p.vel[0] += (fwdGround[0] * along - p.vel[0]) * grip;
-    p.vel[2] += (fwdGround[2] * along - p.vel[2]) * grip;
-    if (overWater && roll > 6) { p.crashed = true; p.ditched = true; }
-  } else if (p.pos[1] > floorY + 0.4) {
-    p.onGround = false;
+
+    // Rotate and lift off.
+    if (plane.onGround && plane.speed >= ROTATE_SPEED && input.pitch > 0.18) {
+      plane.onGround = false;
+      plane.hasFlown = true;
+      plane.pitch = 0.145;
+      plane.vy = plane.speed * Math.sin(0.10);
+      events.push({ type: 'liftoff' });
+    }
   }
-  // Soft ceiling so nobody leaves the island's sky.
-  if (p.pos[1] > 1500) { p.pos[1] = 1500; if (p.vel[1] > 0) p.vel[1] = 0; }
+  return events;
 }
 
-// ---------- model ----------
-// Local space: x right, y up, z aft (nose at -z). Span 11 m, length 8.4 m.
-const CREAM = [242, 232, 210];
-const RED = [198, 52, 44];
-const DARK = [44, 46, 54];
-const GLASS = [70, 120, 150];
+// --- model ---------------------------------------------------------------------
+//
+// Facets are defined once in local space as { pts, colour } and transformed
+// per frame. Dynamic bits (prop blades, beacon) are added at emit time.
 
-function prism(r, toWorld, sections, color) {
-  // sections: [{z, w (half width), top, bot}] lofted quads
-  for (let s = 0; s < sections.length - 1; s++) {
-    const a = sections[s], b = sections[s + 1];
-    const ring = (sec) => [
-      [-sec.w, sec.bot, sec.z], [sec.w, sec.bot, sec.z],
-      [sec.w, sec.top, sec.z], [-sec.w, sec.top, sec.z],
-    ];
-    const ra = ring(a), rb = ring(b);
-    for (let f = 0; f < 4; f++) {
-      const p1 = ra[f], p2 = ra[(f + 1) % 4], p3 = rb[(f + 1) % 4], p4 = rb[f];
-      const n = norm(cross(
-        [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]],
-        [p4[0] - p1[0], p4[1] - p1[1], p4[2] - p1[2]]));
-      r.poly([toWorld(p1), toWorld(p2), toWorld(p3), toWorld(p4)],
-        shade(color, toWorld.n(n)));
+const facets = [];
+function facet(pts, colour) { facets.push({ pts, colour }); }
+function quad(a, b, c, d, colour) { facet([a, b, c, d], colour); }
+function tri(a, b, c, colour) { facet([a, b, c], colour); }
+
+// Tapered 8-sided tube between two stations: z, half-width, half-height,
+// centre height. Colour may be a function of the facet's average angle.
+function tube(z1, w1, h1, cy1, z2, w2, h2, cy2, colourFn) {
+  const ring = (z, w, h, cy) => {
+    const pts = [];
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+      pts.push([Math.cos(a) * w, cy + Math.sin(a) * h, z]);
     }
-  }
-  // nose cap
-  const first = sections[0];
-  r.poly([[-first.w, first.bot, first.z], [first.w, first.bot, first.z],
-          [first.w, first.top, first.z], [-first.w, first.top, first.z]].map(toWorld),
-    shade(color, toWorld.n([0, 0, -1])));
-}
-
-export function drawPlane(r, p, time, opts = {}) {
-  const cockpit = !!opts.cockpit; // pilot's view: nose, prop and wingtips only
-  const { fwd, right, up } = planeBasis(p);
-  const toWorld = (v) => [
-    p.pos[0] + right[0] * v[0] + up[0] * v[1] - fwd[0] * v[2],
-    p.pos[1] + right[1] * v[0] + up[1] * v[1] - fwd[1] * v[2],
-    p.pos[2] + right[2] * v[0] + up[2] * v[1] - fwd[2] * v[2],
-  ];
-  toWorld.n = (v) => norm([
-    right[0] * v[0] + up[0] * v[1] - fwd[0] * v[2],
-    right[1] * v[0] + up[1] * v[1] - fwd[1] * v[2],
-    right[2] * v[0] + up[2] * v[1] - fwd[2] * v[2],
-  ]);
-  const quad = (pts, color, opts) => {
-    const n = norm(cross(
-      [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]],
-      [pts[3][0] - pts[0][0], pts[3][1] - pts[0][1], pts[3][2] - pts[0][2]]));
-    r.poly(pts.map(toWorld), shade(color, toWorld.n(n)), opts);
+    return pts;
   };
+  const r1 = ring(z1, w1, h1, cy1), r2 = ring(z2, w2, h2, cy2);
+  for (let i = 0; i < 8; i++) {
+    const j = (i + 1) % 8;
+    const midAngle = ((i + 0.5) / 8) * Math.PI * 2 + Math.PI / 8;
+    quad(r1[i], r1[j], r2[j], r2[i], colourFn(midAngle));
+  }
+  return { r1, r2 };
+}
 
-  // Fuselage loft, nose to tail (just the cowling from the pilot's seat).
-  const sections = [
-    { z: -4.0, w: 0.52, top: 0.42, bot: -0.5 },
-    { z: -3.2, w: 0.66, top: 0.62, bot: -0.62 },
-    { z: -1.6, w: 0.72, top: 0.78, bot: -0.66 },
-    { z: 0.4, w: 0.68, top: 0.72, bot: -0.6 },
-    { z: 2.2, w: 0.44, top: 0.5, bot: -0.4 },
-    { z: 3.9, w: 0.16, top: 0.34, bot: -0.1 },
+function cap(ringPts, centre, colour) {
+  for (let i = 0; i < ringPts.length; i++) {
+    tri(ringPts[i], ringPts[(i + 1) % ringPts.length], centre, colour);
+  }
+}
+
+// Fuselage: red cowling, cream cabin with a red cheatline, tapered tail.
+const cheatline = (a) => (Math.sin(a) > -0.45 && Math.sin(a) < 0.05 && Math.abs(Math.cos(a)) > 0.55 ? RED : CREAM);
+const nose = tube(-4.35, 0.30, 0.34, 0.12, -3.55, 0.72, 0.78, 0.10, () => RED);
+cap(nose.r1, [0, 0.12, -4.42], RED);
+tube(-3.55, 0.72, 0.78, 0.10, -1.55, 0.86, 0.92, 0.16, cheatline);
+tube(-1.55, 0.86, 0.92, 0.16, 0.95, 0.82, 0.88, 0.18, cheatline);
+tube(0.95, 0.82, 0.88, 0.18, 2.9, 0.46, 0.55, 0.34, cheatline);
+const tailCone = tube(2.9, 0.46, 0.55, 0.34, 4.35, 0.16, 0.26, 0.48, () => CREAM);
+cap(tailCone.r2, [0, 0.48, 4.42], CREAM);
+
+// Cabin glazing: a glasshouse band around the upper cabin.
+tube(-1.95, 0.80, 0.86, 0.34, -0.15, 0.84, 0.90, 0.36,
+  (a) => (Math.sin(a) > 0.18 ? GLASS : CREAM));
+
+// High wing with dihedral and red tips, plus lift struts.
+function wingHalf(sign) {
+  const rootX = 0.55 * sign, tipX = 5.55 * sign, tipStart = 4.35 * sign;
+  const yRoot = 1.12, yTip = 1.12 + Math.tan(4.5 * DEG) * 5.0;
+  const yMid = yRoot + (yTip - yRoot) * ((tipStart - rootX) / (tipX - rootX));
+  const zF = -1.62, zB = 0.08, th = 0.085;
+  const panel = (x1, y1, x2, y2, colour) => {
+    quad([x1, y1 + th, zF], [x2, y2 + th, zF], [x2, y2 + th, zB], [x1, y1 + th, zB], colour); // top
+    quad([x1, y1 - th, zB], [x2, y2 - th, zB], [x2, y2 - th, zF], [x1, y1 - th, zF], colour); // underside
+    quad([x1, y1 - th, zF], [x2, y2 - th, zF], [x2, y2 + th, zF], [x1, y1 + th, zF], colour); // leading edge
+    quad([x2, y2 - th, zB], [x1, y1 - th, zB], [x1, y1 + th, zB], [x2, y2 + th, zB], colour); // trailing edge
+  };
+  panel(rootX, yRoot, tipStart, yMid, CREAM);
+  panel(tipStart, yMid, tipX, yTip, RED);
+  // Tip cap.
+  quad([tipX, yTip - th, zF], [tipX, yTip - th, zB], [tipX, yTip + th, zB], [tipX, yTip + th, zF], RED);
+  // Struts from lower fuselage to mid-wing.
+  const sx = 2.7 * sign, sy = yRoot + (yTip - yRoot) * 0.43;
+  quad([0.62 * sign, -0.55, -1.15], [0.62 * sign, -0.55, -0.95], [sx, sy - 0.1, -0.95], [sx, sy - 0.1, -1.15], CREAM);
+  quad([0.62 * sign, -0.55, -0.35], [0.62 * sign, -0.55, -0.15], [sx, sy - 0.1, -0.15], [sx, sy - 0.1, -0.35], CREAM);
+}
+wingHalf(1);
+wingHalf(-1);
+// Wing centre section over the cabin.
+quad([-0.6, 1.21, -1.62], [0.6, 1.21, -1.62], [0.6, 1.21, 0.08], [-0.6, 1.21, 0.08], CREAM);
+
+// Tailplane and fin (red, with a cream rudder flash).
+quad([-1.95, 0.62, 3.55], [1.95, 0.62, 3.55], [1.80, 0.62, 4.55], [-1.80, 0.62, 4.55], CREAM);
+quad([-1.95, 0.54, 4.55], [1.80, 0.54, 4.55], [1.95, 0.54, 3.55], [-1.80, 0.54, 3.55], CREAM);
+const finShape = [[0, 0.55, 2.95], [0, 2.05, 3.85], [0, 2.12, 4.42], [0, 0.55, 4.55]];
+for (const s of [-1, 1]) {
+  const off = 0.07 * s;
+  const pts = finShape.map(([x, y, z]) => [x + off, y, z]);
+  if (s < 0) pts.reverse();
+  facet(pts, RED);
+}
+quad([-0.07, 2.05, 3.85], [0.07, 2.05, 3.85], [0.07, 2.12, 4.42], [-0.07, 2.12, 4.42], RED);
+
+// Fixed gear: legs, wheel pants and tyres; small tail wheel.
+function mainGear(sign) {
+  const x = 1.18 * sign;
+  quad([0.55 * sign, -0.62, -1.30], [0.55 * sign, -0.62, -1.05], [x, -1.28, -1.05], [x, -1.28, -1.30], CREAM);
+  quad([0.55 * sign, -0.62, -0.55], [0.55 * sign, -0.62, -0.32], [x, -1.28, -0.32], [x, -1.28, -0.55], CREAM);
+  // Wheel pant (cream teardrop box) and tyre below it.
+  const pant = [
+    [x - 0.17, -0.92, -1.52], [x + 0.17, -0.92, -1.52],
+    [x + 0.17, -0.92, -0.18], [x - 0.17, -0.92, -0.18],
+    [x - 0.17, -1.30, -1.38], [x + 0.17, -1.30, -1.38],
+    [x + 0.17, -1.30, -0.30], [x - 0.17, -1.30, -0.30],
   ];
-  prism(r, toWorld, cockpit ? sections.slice(0, 3) : sections, CREAM);
-  if (!cockpit) {
-    // Red cheatline along the cabin
-    for (const s of [-1, 1]) {
-      quad([[s * 0.73, -0.05, -2.6], [s * 0.73, -0.05, 1.6],
-            [s * 0.5, 0.12, 2.6], [s * 0.67, 0.16, -2.6]], RED);
-    }
-    // Canopy glass
-    prism(r, toWorld, [
-      { z: -2.5, w: 0.5, top: 0.98, bot: 0.55 },
-      { z: -1.2, w: 0.58, top: 1.12, bot: 0.55 },
-      { z: 0.2, w: 0.5, top: 0.95, bot: 0.55 },
-    ], GLASS);
+  quad(pant[0], pant[1], pant[2], pant[3], RED);
+  quad(pant[4], pant[7], pant[6], pant[5], RED);
+  quad(pant[0], pant[4], pant[5], pant[1], RED);
+  quad(pant[1], pant[5], pant[6], pant[2], RED);
+  quad(pant[2], pant[6], pant[7], pant[3], RED);
+  quad(pant[3], pant[7], pant[4], pant[0], RED);
+  quad([x - 0.13, -1.38, -1.18], [x + 0.13, -1.38, -1.18],
+    [x + 0.13, -1.38, -0.52], [x - 0.13, -1.38, -0.52], TYRE);
+}
+mainGear(1);
+mainGear(-1);
+quad([-0.09, -0.28, 4.05], [0.09, -0.28, 4.05], [0.09, -0.28, 4.38], [-0.09, -0.28, 4.38], TYRE);
+
+// Exhaust stub and aerial mast.
+quad([0.55, -0.72, -3.3], [0.72, -0.78, -3.3], [0.72, -0.78, -2.9], [0.55, -0.72, -2.9], DARK);
+tri([-0.03, 1.28, 0.55], [0.03, 1.28, 0.55], [0, 1.78, 0.72], DARK);
+
+export function emitPlane(batch, plane, time) {
+  const { fwd, right, up } = planeBasis(plane);
+  const back = [-fwd[0], -fwd[1], -fwd[2]];
+  const toWorld = ([lx, ly, lz]) => [
+    plane.pos[0] + right[0] * lx + up[0] * ly + back[0] * lz,
+    plane.pos[1] + right[1] * lx + up[1] * ly + back[1] * lz,
+    plane.pos[2] + right[2] * lx + up[2] * ly + back[2] * lz,
+  ];
+  for (const f of facets) {
+    batch.pushLit(f.pts.map(toWorld), f.colour);
   }
-  // High wing with slight dihedral, red tips
-  const wingY = 1.02, halfSpan = 5.5, chordF = -1.95, chordB = -0.35;
-  for (const s of [-1, 1]) {
-    const tipY = wingY + 0.42;
-    const rootX = cockpit ? s * 0.95 : 0; // centre section is over the pilot's head
-    const rootY = wingY + (cockpit ? 0.07 : 0);
-    quad([[rootX, rootY, chordF], [s * halfSpan, tipY, chordF + 0.25],
-          [s * halfSpan, tipY, chordB - 0.1], [rootX, rootY, chordB]], CREAM);
-    quad([[rootX, rootY - 0.09, chordB], [s * halfSpan, tipY - 0.09, chordB - 0.1],
-          [s * halfSpan, tipY - 0.09, chordF + 0.25], [rootX, rootY - 0.09, chordF]], [214, 200, 176]);
-    quad([[s * (halfSpan - 1.15), wingY + 0.34, chordF + 0.2], [s * halfSpan, tipY, chordF + 0.25],
-          [s * halfSpan, tipY, chordB - 0.1], [s * (halfSpan - 1.15), wingY + 0.34, chordB - 0.05]], RED);
-    // strut
-    r.line(toWorld([s * 0.55, -0.45, -1.5]), toWorld([s * 2.5, wingY + 0.16, -1.45]),
-      shade(DARK, [0, 1, 0]), 2.5);
+
+  // Propeller: spinner, two blades, and a translucent disc that takes
+  // over visually as the revs rise.
+  const hub = [0, 0.12, -4.48];
+  const bladeLen = 1.28;
+  for (const s of [0, Math.PI]) {
+    const a = plane.propAngle + s;
+    const dx = Math.cos(a), dy = Math.sin(a);
+    const px = -dy * 0.085, py = dx * 0.085;
+    batch.pushLit([
+      toWorld([hub[0] + px, hub[1] + py, hub[2]]),
+      toWorld([hub[0] - px, hub[1] - py, hub[2]]),
+      toWorld([hub[0] + dx * bladeLen - px * 0.6, hub[1] + dy * bladeLen - py * 0.6, hub[2]]),
+      toWorld([hub[0] + dx * bladeLen + px * 0.6, hub[1] + dy * bladeLen + py * 0.6, hub[2]]),
+    ], DARK);
   }
-  // Tailplane and fin
-  quad([[-1.9, 0.42, 3.15], [1.9, 0.42, 3.15], [1.7, 0.42, 4.15], [-1.7, 0.42, 4.15]], RED);
-  quad([[0, 0.3, 2.7], [0, 1.85, 3.55], [0, 1.8, 4.2], [0, 0.35, 4.2]], RED);
-  quad([[0.06, 0.3, 2.7], [0.06, 0.35, 4.2], [0.06, 1.8, 4.2], [0.06, 1.85, 3.55]], [176, 44, 38]);
-  // Landing gear: legs, spats, wheels
-  for (const s of [-1, 1]) {
-    r.line(toWorld([s * 0.5, -0.55, -1.7]), toWorld([s * 1.05, -1.5, -1.55]),
-      shade(DARK, [0, 1, 0]), 3);
-    const wheel = [s * 1.05, -1.55, -1.55];
-    quad([[wheel[0] - 0.14, wheel[1] + 0.42, wheel[2] - 0.42],
-          [wheel[0] + 0.14, wheel[1] + 0.42, wheel[2] - 0.42],
-          [wheel[0] + 0.14, wheel[1] - 0.42, wheel[2] + 0.42],
-          [wheel[0] - 0.14, wheel[1] - 0.42, wheel[2] + 0.42]], DARK);
+  const discAlpha = 0.04 + plane.rpm * 0.13;
+  const discPts = [];
+  for (let i = 0; i < 22; i++) {
+    const a = (i / 22) * Math.PI * 2;
+    discPts.push(toWorld([Math.cos(a) * bladeLen, 0.12 + Math.sin(a) * bladeLen, -4.50]));
   }
-  r.line(toWorld([0, -0.5, -3.3]), toWorld([0, -1.5, -3.45]), shade(DARK, [0, 1, 0]), 2.5);
-  // Propeller: blurred disc plus two blades and spinner
-  const propC = [0, 0.05, -4.18];
-  const disc = [];
-  for (let i = 0; i < 18; i++) {
-    const a = (i / 18) * Math.PI * 2;
-    disc.push(toWorld([Math.cos(a) * 1.55, 0.05 + Math.sin(a) * 1.55, -4.18]));
+  batch.push(discPts, [52, 48, 46], { alpha: discAlpha });
+  // Spinner cone.
+  const spinnerBase = [];
+  for (let i = 0; i < 10; i++) {
+    const a = (i / 10) * Math.PI * 2;
+    spinnerBase.push(toWorld([Math.cos(a) * 0.30, 0.12 + Math.sin(a) * 0.30, -4.42]));
   }
-  r.poly(disc, [52, 50, 56], { alpha: 0.32, noFog: true });
-  for (const k of [0, Math.PI]) {
-    const a = p.propAngle + k;
-    const tip = [Math.cos(a) * 1.5, 0.05 + Math.sin(a) * 1.5, -4.2];
-    const root = [Math.cos(a) * 0.18, 0.05 + Math.sin(a) * 0.18, -4.2];
-    const side = [-Math.sin(a) * 0.09, Math.cos(a) * 0.09, 0];
-    quad([
-      [root[0] + side[0], root[1] + side[1], root[2]],
-      [tip[0] + side[0] * 0.5, tip[1] + side[1] * 0.5, tip[2]],
-      [tip[0] - side[0] * 0.5, tip[1] - side[1] * 0.5, tip[2]],
-      [root[0] - side[0], root[1] - side[1], root[2]],
-    ], DARK, { alpha: 0.85 });
+  const spinnerTip = toWorld([0, 0.12, -4.95]);
+  for (let i = 0; i < 10; i++) {
+    batch.pushLit([spinnerBase[i], spinnerBase[(i + 1) % 10], spinnerTip], RED);
   }
-  r.glow(toWorld(propC), 0.34, [200, 60, 50], 0.9);
-  // Nav lights: red left, green right, strobe on the tail
-  r.glow(toWorld([-halfSpan, wingY + 0.42, -1.2]), 0.5, [255, 60, 50], 0.95);
-  r.glow(toWorld([halfSpan, wingY + 0.42, -1.2]), 0.5, [70, 255, 120], 0.95);
-  if (Math.sin(time * 5.2) > 0.86) r.glow(toWorld([0, 1.85, 4.2]), 0.85, [255, 255, 255], 0.95);
+
+  // Navigation lights and the fin beacon.
+  const nav = (lx, colour) => {
+    const c = toWorld([lx, 1.52, -0.8]);
+    batch.pushBox(c[0], c[1], c[2], 0.14, 0.14, 0.3, plane.heading,
+      { top: colour, side: colour, end: colour });
+  };
+  nav(-5.55, [255, 60, 50]);
+  nav(5.55, [60, 255, 130]);
+  if (Math.sin(time * 4.4) > 0.35) {
+    const c = toWorld([0, 2.22, 4.15]);
+    batch.pushBox(c[0], c[1], c[2], 0.16, 0.16, 0.16, 0,
+      { top: [255, 70, 55], side: [255, 70, 55], end: [255, 70, 55] });
+  }
+}
+
+// Soft blob shadow on the ground below — the single best landing cue.
+export function emitShadow(batch, plane) {
+  const ground = groundInfo(plane.pos[0], plane.pos[2]);
+  const heightAbove = plane.pos[1] - ground.y;
+  if (heightAbove > 130) return;
+  const alpha = clamp(0.42 - heightAbove * 0.0028, 0.05, 0.42);
+  const spread = 1 + heightAbove * 0.012;
+  const { fwd, right } = attitudeBasis(plane.heading, 0, 0);
+  const cx = plane.pos[0] + 2.2, cz = plane.pos[2] + 0.6; // sun from WNW
+  const y = ground.y + 0.22;
+  const pt = (along, across) => [
+    cx + fwd[0] * along * spread + right[0] * across * spread,
+    y,
+    cz + fwd[2] * along * spread + right[2] * across * spread,
+  ];
+  // Fuselage streak plus wing bar, like a real aeroplane shadow.
+  batch.push([pt(4.6, -0.8), pt(4.6, 0.8), pt(-4.6, 0.8), pt(-4.6, -0.8)],
+    [18, 26, 34], { alpha });
+  batch.push([pt(1.6, -5.6), pt(1.6, 5.6), pt(-0.2, 5.6), pt(-0.2, -5.6)],
+    [18, 26, 34], { alpha });
 }

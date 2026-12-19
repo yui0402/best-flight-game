@@ -1,285 +1,429 @@
-// main.js — Skybound Courier: bootstrap, input, cameras and the game loop.
-// States: title (orbiting the parked plane), flying, paused, ended.
-// ?shot=1..4 stages composed scenes for screenshots of the real render.
+// main.js — Skybound Courier entry point.
+//
+// Wires the pieces together: input (keys, mouse, wheel), the fixed-step
+// flight loop, chase/cockpit/title cameras, scene assembly in painter
+// order, and the DOM overlay cards. Also carries the ?shot=1..4 staging
+// used to photograph the game for the entry screenshots: composed scenes
+// rendered by exactly the same code path as play, with physics frozen.
 
-import { Renderer } from './render3d.js';
-import { drawWorld, RINGS, RUNWAY } from './world.js';
-import { createPlane, drawPlane, planeBasis, stepPlane } from './aircraft.js';
-import { createMission, missionSummary, stepMission } from './missions.js';
-import { drawCockpit, drawHud } from './hud.js';
+import {
+  Camera, PolyBatch, drawSky, drawClouds, attitudeBasis,
+  clamp, lerp, DEG,
+} from './render3d.js';
+import {
+  emitTerrain, emitSea, emitRunway, emitBuildings, emitTrees,
+  emitRing, RINGS, CLOUDS, RUNWAY,
+} from './world.js';
+import { createPlane, stepPlane, emitPlane, emitShadow } from './aircraft.js';
+import {
+  createMission, updateMission, handleEvent, objectiveText, targetInfo,
+} from './missions.js';
+import { drawHUD, drawCockpit, drawVignette, formatTime } from './hud.js';
 import { GameAudio } from './audio.js';
 
 const canvas = document.getElementById('game');
-const renderer = new Renderer(canvas);
+const ctx = canvas.getContext('2d');
+const titleEl = document.getElementById('title');
+const pauseEl = document.getElementById('pause');
+const endEl = document.getElementById('endcard');
+
+const cam = new Camera();
+const batch = new PolyBatch();
 const audio = new GameAudio();
 
 let plane = createPlane();
 let mission = createMission();
-let state = 'title'; // title | flying | paused | ended
-let cameraMode = 'chase'; // chase | cockpit
-let time = 0;
-let endShownAt = 0;
+let state = 'title';            // title | playing | paused | done
+let cockpit = false;
+let endCardAt = null;           // time to reveal the end card
+let simTime = 0;
 
-const keys = new Set();
-const mouse = { down: false, x: 0, y: 0 };
-const shotParam = new URLSearchParams(location.search).get('shot');
+// Chase camera smoothing state.
+const chase = { heading: 0, pos: [0, 0, 0], snapped: false };
 
-function resize() { renderer.resize(); }
-window.addEventListener('resize', resize);
-resize();
-
-window.addEventListener('keydown', (e) => {
-  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
-  keys.add(e.code);
-  if (e.code === 'KeyC' && state === 'flying') {
-    cameraMode = cameraMode === 'chase' ? 'cockpit' : 'chase';
-  }
-  if (e.code === 'KeyP') {
-    if (state === 'flying') { state = 'paused'; show('paused', true); }
-    else if (state === 'paused') { state = 'flying'; show('paused', false); }
-  }
-  if (e.code === 'KeyM') audio.setMuted(!audio.muted);
-  if (e.code === 'KeyR' && (state === 'flying' || state === 'ended')) restart();
-  if (e.code === 'Enter' && state === 'title') startFlight();
-});
-window.addEventListener('keyup', (e) => keys.delete(e.code));
-canvas.addEventListener('mousedown', (e) => { mouse.down = true; mouse.x = e.clientX; mouse.y = e.clientY; });
-window.addEventListener('mouseup', () => { mouse.down = false; });
-window.addEventListener('mousemove', (e) => { mouse.x = e.clientX; mouse.y = e.clientY; });
-window.addEventListener('wheel', (e) => {
-  if (state === 'flying') plane.throttle = Math.max(0, Math.min(1, plane.throttle - Math.sign(e.deltaY) * 0.06));
-}, { passive: true });
-
-function show(id, on) {
-  document.getElementById(id).classList.toggle('hidden', !on);
-}
-
-function startFlight() {
-  audio.start();
-  state = 'flying';
-  show('title', false);
-  show('endcard', false);
-}
-
-function restart() {
+function resetRun() {
   plane = createPlane();
   mission = createMission();
-  cameraMode = 'chase';
-  camSnap = true;
-  startFlight();
+  endCardAt = null;
+  chase.snapped = false;
+  chase.heading = plane.heading;
 }
 
-document.getElementById('startBtn').addEventListener('click', startFlight);
-document.getElementById('againBtn').addEventListener('click', restart);
+// --- input ----------------------------------------------------------------------
 
-function readInput(dt) {
-  const input = { pitch: 0, roll: 0, rudder: 0, throttleDelta: 0, brake: false };
-  if (keys.has('ArrowUp')) input.pitch += 1;
-  if (keys.has('ArrowDown')) input.pitch -= 1;
-  if (keys.has('ArrowLeft')) input.roll -= 1;
-  if (keys.has('ArrowRight')) input.roll += 1;
-  if (keys.has('KeyA')) input.rudder -= 1;
-  if (keys.has('KeyD')) input.rudder += 1;
-  if (keys.has('KeyW')) input.pitch += 1;
-  if (keys.has('KeyS')) input.pitch -= 1;
-  if (keys.has('ShiftLeft') || keys.has('ShiftRight')) input.throttleDelta += 0.55;
-  if (keys.has('ControlLeft') || keys.has('ControlRight')) input.throttleDelta -= 0.7;
-  if (keys.has('KeyB') || keys.has('Space')) input.brake = true;
-  if (mouse.down && state === 'flying') {
-    const dx = (mouse.x / window.innerWidth - 0.5) * 2;
-    const dy = (mouse.y / window.innerHeight - 0.5) * 2;
-    input.roll += Math.max(-1, Math.min(1, dx * 1.6));
-    input.pitch += Math.max(-1, Math.min(1, -dy * 1.4));
+const keys = new Set();
+let mouseSteer = null;          // {x, y} in -1..1 while pointer held
+
+window.addEventListener('keydown', (e) => {
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+    e.preventDefault();
   }
-  input.pitch = Math.max(-1, Math.min(1, input.pitch));
-  input.roll = Math.max(-1, Math.min(1, input.roll));
-  if (mission.fuel <= 0) input.throttleDelta = -2; // dead engine
+  if (e.repeat) return;
+  keys.add(e.code);
+  audio.ensureStarted();
+  if (state === 'title' && (e.code === 'Enter' || e.code === 'Space')) startRun();
+  else if (e.code === 'KeyC' && (state === 'playing' || state === 'done')) {
+    cockpit = !cockpit;
+    chase.snapped = false;
+  } else if (e.code === 'KeyP') {
+    if (state === 'playing') { state = 'paused'; pauseEl.classList.remove('hidden'); }
+    else if (state === 'paused') { state = 'playing'; pauseEl.classList.add('hidden'); }
+  } else if (e.code === 'KeyR' && state !== 'title') {
+    pauseEl.classList.add('hidden');
+    endEl.classList.add('hidden');
+    resetRun();
+    state = 'playing';
+  } else if (e.code === 'KeyM') {
+    audio.toggleMute();
+  }
+});
+window.addEventListener('keyup', (e) => keys.delete(e.code));
+window.addEventListener('blur', () => keys.clear());
+
+canvas.addEventListener('pointerdown', (e) => {
+  audio.ensureStarted();
+  mouseSteer = steerFromEvent(e);
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (mouseSteer) mouseSteer = steerFromEvent(e);
+});
+canvas.addEventListener('pointerup', () => { mouseSteer = null; });
+canvas.addEventListener('pointercancel', () => { mouseSteer = null; });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+window.addEventListener('wheel', (e) => {
+  if (state !== 'playing') return;
+  plane.throttle = clamp(plane.throttle - Math.sign(e.deltaY) * 0.07, 0, 1);
+}, { passive: true });
+
+function steerFromEvent(e) {
+  return {
+    x: clamp((e.clientX / window.innerWidth) * 2 - 1, -1, 1),
+    y: clamp((e.clientY / window.innerHeight) * 2 - 1, -1, 1),
+  };
+}
+
+function readInput() {
+  const input = { pitch: 0, roll: 0, rudder: 0, throttleRate: 0, brake: false };
+  // Stick convention: pull (Down) climbs, push (Up) descends.
+  if (keys.has('ArrowDown')) input.pitch += 1;
+  if (keys.has('ArrowUp')) input.pitch -= 1;
+  if (keys.has('ArrowRight')) input.roll += 1;
+  if (keys.has('ArrowLeft')) input.roll -= 1;
+  if (keys.has('KeyD')) input.rudder += 1;
+  if (keys.has('KeyA')) input.rudder -= 1;
+  if (keys.has('ShiftLeft') || keys.has('ShiftRight')) input.throttleRate += 1;
+  if (keys.has('ControlLeft') || keys.has('ControlRight')) input.throttleRate -= 1;
+  if (keys.has('KeyB')) input.brake = true;
+  if (mouseSteer) {
+    input.roll += clamp(mouseSteer.x * 1.6, -1, 1);
+    input.pitch += clamp(mouseSteer.y * 1.6, -1, 1);
+  }
+  input.pitch = clamp(input.pitch, -1, 1);
+  input.roll = clamp(input.roll, -1, 1);
   return input;
 }
 
-function windAt(t) {
-  return [
-    2.6 + Math.sin(t * 0.35) * 1.1 + Math.sin(t * 1.7) * 0.4,
-    Math.sin(t * 0.9) * 0.35,
-    1.0 + Math.cos(t * 0.27) * 0.9,
-  ];
+// --- overlay flow -----------------------------------------------------------------
+
+function startRun() {
+  audio.ensureStarted();
+  titleEl.classList.add('hidden');
+  endEl.classList.add('hidden');
+  resetRun();
+  state = 'playing';
 }
 
-// --- cameras ---
-let camSnap = true;
-const camPos = [0, 120, 400];
+document.getElementById('startBtn').addEventListener('click', startRun);
+document.getElementById('againBtn').addEventListener('click', startRun);
+document.getElementById('resumeBtn').addEventListener('click', () => {
+  if (state === 'paused') { state = 'playing'; pauseEl.classList.add('hidden'); }
+});
+
+function showEndCard() {
+  const o = mission.outcome;
+  document.getElementById('endKicker').textContent =
+    o.success ? 'RUN COMPLETE' : 'RUN OVER';
+  document.getElementById('endTitle').textContent = o.title;
+  const rows = mission.log
+    .map((line) => `<tr><td>${line.label}</td><td>${line.points.toLocaleString('en-GB')}</td></tr>`)
+    .join('');
+  document.getElementById('endStats').innerHTML = `
+    <div class="grade">${o.grade}</div>
+    <p style="margin-bottom:12px">${o.detail}</p>
+    <table>${rows}
+      <tr><td>Rings delivered</td><td>${mission.ringsPassed} / ${RINGS.length}</td></tr>
+      <tr><td>Flight time</td><td>${formatTime(mission.elapsed)}</td></tr>
+      <tr class="total"><td>Total</td><td>${mission.score.toLocaleString('en-GB')}</td></tr>
+    </table>`;
+  endEl.classList.remove('hidden');
+  state = 'done';
+  if (o.success) audio.fanfare();
+}
+
+// --- screenshot staging -------------------------------------------------------------
+//
+// ?shot=1..4 places the aeroplane in a composed scene with the HUD live
+// and physics frozen (prop, clouds, lights and water still animate).
+// These are the entry screenshots: real renders of the shipped game.
+
+const shotParam = new URLSearchParams(window.location.search).get('shot');
+const shotMode = shotParam !== null;
+
+function stageShot(n) {
+  const presets = {
+    // Cover: banking toward the gold ring over the north coast at sunset.
+    1: {
+      pos: [562, 158, -698], heading: 333, pitch: 2, roll: 26,
+      speed: 52, throttle: 0.74, ringIndex: 1, score: 1475,
+      fuel: 83, elapsed: 74, cockpit: false,
+    },
+    // Cockpit: lit gauges, ring dead ahead over the hills.
+    2: {
+      pos: [-138, 232, -698], heading: 309, pitch: 1, roll: -6,
+      speed: 55, throttle: 0.78, ringIndex: 2, score: 2980,
+      fuel: 74, elapsed: 129, cockpit: true,
+    },
+    // Short final: strip, hangar and PAPI lights ahead, all mail delivered.
+    3: {
+      pos: [883, 44, 878], heading: 359, pitch: -3, roll: 2,
+      speed: 33, throttle: 0.34, ringIndex: 8, score: 9875,
+      fuel: 39, elapsed: 254, cockpit: false,
+    },
+    // High over the archipelago, islets and sunset beyond the island.
+    4: {
+      pos: [1275, 648, 1275], heading: 300, pitch: -2, roll: -16,
+      speed: 58, throttle: 0.82, ringIndex: 5, score: 7125,
+      fuel: 56, elapsed: 197, cockpit: false,
+    },
+  };
+  const p = presets[n] || presets[1];
+  plane.pos = [...p.pos];
+  plane.heading = p.heading * DEG;
+  plane.pitch = p.pitch * DEG;
+  plane.roll = p.roll * DEG;
+  plane.speed = p.speed;
+  plane.throttle = p.throttle;
+  plane.rpm = p.throttle;
+  plane.onGround = false;
+  plane.hasFlown = true;
+  plane.vy = plane.speed * Math.sin(plane.pitch);
+  mission.phase = 'flying';
+  mission.started = true;
+  mission.ringIndex = p.ringIndex;
+  mission.ringsPassed = p.ringIndex;
+  mission.score = p.score;
+  mission.fuel = p.fuel;
+  mission.elapsed = p.elapsed;
+  cockpit = p.cockpit;
+  titleEl.classList.add('hidden');
+  state = 'playing';
+  chase.snapped = false;
+}
+
+if (shotMode) stageShot(Number(shotParam));
+
+// --- simulation ---------------------------------------------------------------------
+
+function angleLerp(a, b, t) {
+  let d = (b - a) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
+}
+
+function simulate(dt) {
+  const input = mission.phase === 'done'
+    ? { pitch: 0, roll: 0, rudder: 0, throttleRate: -1, brake: true }
+    : readInput();
+  const power = mission.fuel > 0 ? (mission.damage > 70 ? 0.72 : 1) : 0;
+  const gust = Math.sin(simTime * 0.7) * 0.7 + Math.sin(simTime * 1.9) * 0.35;
+  const env = { power, wind: [1.8 + gust, 0.8 + gust * 0.4] };
+
+  const steps = Math.max(1, Math.round(dt / (1 / 120)));
+  const sub = dt / steps;
+  for (let i = 0; i < steps; i++) {
+    const prevPos = [...plane.pos];
+    const events = stepPlane(plane, input, sub, env);
+    const ringResult = updateMission(mission, plane, prevPos, sub, simTime);
+    if (ringResult === 'ring') {
+      const last = mission.log[mission.log.length - 1];
+      audio.chime(last && last.points > 1330);
+    }
+    for (const event of events) {
+      const sound = handleEvent(mission, plane, event, simTime);
+      if (sound === 'thud') audio.thud(event.sink > 3.4);
+      if (sound === 'crash') audio.thud(true);
+      if (mission.phase === 'done' && endCardAt === null) {
+        endCardAt = simTime + (mission.outcome.success ? 1.0 : 1.6);
+      }
+    }
+  }
+  if (endCardAt !== null && simTime >= endCardAt && state === 'playing') {
+    showEndCard();
+  }
+}
+
+// --- cameras --------------------------------------------------------------------------
 
 function updateCamera(dt) {
-  const cam = renderer.cam;
   if (state === 'title') {
-    const a = time * 0.11;
+    // Slow orbit around the parked courier for the title backdrop.
+    const a = simTime * 0.09 + 2.2;
+    const r = 30;
     cam.pos = [
-      plane.pos[0] + Math.sin(a) * 34,
-      plane.pos[1] + 7 + Math.sin(time * 0.23) * 2,
-      plane.pos[2] + Math.cos(a) * 34,
+      plane.pos[0] + Math.sin(a) * r,
+      plane.pos[1] + 6.5 + Math.sin(simTime * 0.23) * 1.6,
+      plane.pos[2] + Math.cos(a) * r,
     ];
-    lookAt(cam, [plane.pos[0], plane.pos[1] + 1.2, plane.pos[2]]);
+    const dx = plane.pos[0] - cam.pos[0];
+    const dz = plane.pos[2] - cam.pos[2];
+    cam.heading = Math.atan2(dx, -dz);
+    cam.pitch = -0.13;
     cam.roll = 0;
-    cam.fov = 1.05;
-    cam.update();
-    return;
-  }
-  if (cameraMode === 'cockpit') {
-    const { fwd, up } = planeBasis(plane);
-    // Pilot's eye: ahead of the wing, above the cowling line.
+    cam.fovY = 55 * DEG;
+  } else if (cockpit) {
+    const { fwd, right, up } = attitudeBasis(plane.heading, plane.pitch, plane.roll);
+    const shake = plane.rpm * 0.012;
     cam.pos = [
-      plane.pos[0] + up[0] * 1.3 + fwd[0] * 1.25,
-      plane.pos[1] + up[1] * 1.3 + fwd[1] * 1.25,
-      plane.pos[2] + up[2] * 1.3 + fwd[2] * 1.25,
+      plane.pos[0] + up[0] * 0.72 + fwd[0] * 0.30 + right[0] * Math.sin(simTime * 47) * shake,
+      plane.pos[1] + up[1] * 0.72 + fwd[1] * 0.30 + Math.sin(simTime * 53) * shake,
+      plane.pos[2] + up[2] * 0.72 + fwd[2] * 0.30 + right[2] * Math.sin(simTime * 47) * shake,
     ];
-    cam.yaw = plane.yaw;
-    cam.pitch = plane.pitch + 0.02;
+    cam.heading = plane.heading;
+    cam.pitch = plane.pitch - 0.05;
     cam.roll = plane.roll;
-    cam.fov = 1.18;
-    cam.update();
-    return;
-  }
-  // Chase: behind and above, lagging the turn, FOV widening with speed.
-  const { fwd } = planeBasis(plane);
-  const back = shotParam ? 23 : 22;
-  const desired = [
-    plane.pos[0] - fwd[0] * back,
-    plane.pos[1] - fwd[1] * back * 0.55 + 5.2,
-    plane.pos[2] - fwd[2] * back,
-  ];
-  if (camSnap) {
-    camPos[0] = desired[0]; camPos[1] = desired[1]; camPos[2] = desired[2];
-    camSnap = false;
+    cam.fovY = 66 * DEG;
   } else {
-    const k = 1 - Math.exp(-dt * 3.4);
-    for (let i = 0; i < 3; i++) camPos[i] += (desired[i] - camPos[i]) * k;
+    // Chase: heading follows with lag so turns swing the world around the
+    // aeroplane instead of locking to it.
+    const follow = shotMode ? 1 : 1 - Math.exp(-dt * 2.6);
+    chase.heading = chase.snapped
+      ? angleLerp(chase.heading, plane.heading, follow)
+      : plane.heading;
+    const dist = plane.onGround ? 19 : 16.5 + plane.speed * 0.075;
+    const height = plane.onGround ? 4.6 : 4.9 + Math.max(0, plane.pitch) * 3;
+    const back = [
+      -Math.sin(chase.heading) * dist,
+      height,
+      Math.cos(chase.heading) * dist,
+    ];
+    const desired = [
+      plane.pos[0] + back[0],
+      plane.pos[1] + back[1],
+      plane.pos[2] + back[2],
+    ];
+    if (!chase.snapped || shotMode) {
+      chase.pos = desired;
+      chase.snapped = true;
+    } else {
+      const k = 1 - Math.exp(-dt * 5.2);
+      chase.pos = [
+        lerp(chase.pos[0], desired[0], k),
+        lerp(chase.pos[1], desired[1], k),
+        lerp(chase.pos[2], desired[2], k),
+      ];
+    }
+    cam.pos = chase.pos;
+    cam.heading = chase.heading;
+    cam.pitch = -0.048 + plane.pitch * 0.36;
+    cam.roll = plane.roll * 0.42;
+    cam.fovY = 62 * DEG;
   }
-  cam.pos = [...camPos];
-  lookAt(cam, [
-    plane.pos[0] + fwd[0] * 34,
-    plane.pos[1] + fwd[1] * 34 + 1.5,
-    plane.pos[2] + fwd[2] * 34,
-  ]);
-  cam.roll = plane.roll * 0.52;
-  cam.fov = 1.16 + Math.min(0.22, Math.max(0, plane.airspeed - 45) * 0.006);
+  cam.setViewport(viewW, viewH);
   cam.update();
 }
 
-function lookAt(cam, target) {
-  const dx = target[0] - cam.pos[0];
-  const dy = target[1] - cam.pos[1];
-  const dz = target[2] - cam.pos[2];
-  cam.yaw = Math.atan2(-dx, -dz);
-  cam.pitch = Math.atan2(dy, Math.hypot(dx, dz));
-}
-
-// --- screenshot staging: real flight state, composed for the camera ---
-function stageShot(n) {
-  state = 'flying';
-  show('title', false);
-  mission.started = true;
-  const place = (pos, yawDeg, pitch, roll, speed, throttle) => {
-    plane.pos = [...pos];
-    plane.yaw = (-yawDeg * Math.PI) / 180;
-    plane.pitch = pitch;
-    plane.roll = roll;
-    const { fwd } = planeBasis(plane);
-    plane.vel = [fwd[0] * speed, fwd[1] * speed, fwd[2] * speed];
-    plane.throttle = throttle;
-    plane.rpm = 0.12 + throttle * 0.88;
-    plane.onGround = false;
-    plane.airspeed = speed;
-  };
-  if (n === 1) { // cover: banking over the coast toward the gold ring
-    place([-720, 330, -720], 315, 0.0, -0.34, 54, 0.82);
-    mission.nextRing = 2; mission.score = 1180; mission.fuel = 0.76; mission.elapsed = 214;
-  } else if (n === 2) { // cockpit on final for a ring over the bay
-    place([880, 184, 1340], 4, -0.03, 0.06, 47, 0.64);
-    mission.nextRing = 6; mission.score = 3140; mission.fuel = 0.52; mission.elapsed = 402;
-    cameraMode = 'cockpit';
-  } else if (n === 3) { // low pass down the strip, hangar and tower abeam
-    place([96, 74, 1330], 2, -0.05, 0.1, 58, 0.7);
-    mission.nextRing = RINGS.length; mission.score = 4520; mission.fuel = 0.3; mission.elapsed = 536;
-  } else { // high over the archipelago
-    place([1520, 640, 1560], 318, -0.04, -0.22, 61, 0.88);
-    mission.nextRing = 4; mission.score = 2210; mission.fuel = 0.63; mission.elapsed = 318;
+// Prop disc + cowling top, seen from the pilot's seat.
+function emitCockpitNose() {
+  const { fwd, right, up } = attitudeBasis(plane.heading, plane.pitch, plane.roll);
+  const back = [-fwd[0], -fwd[1], -fwd[2]];
+  const toWorld = ([lx, ly, lz]) => [
+    plane.pos[0] + right[0] * lx + up[0] * ly + back[0] * lz,
+    plane.pos[1] + right[1] * lx + up[1] * ly + back[1] * lz,
+    plane.pos[2] + right[2] * lx + up[2] * ly + back[2] * lz,
+  ];
+  // Cowling top surface, sloping away below the pilot's eye line.
+  batch.pushLit([
+    toWorld([-0.50, 0.38, -2.2]), toWorld([0.50, 0.38, -2.2]),
+    toWorld([0.30, 0.24, -4.35]), toWorld([-0.30, 0.24, -4.35]),
+  ], [172, 44, 38]);
+  // Spinning prop disc, faint enough to see the ring through it.
+  const discPts = [];
+  for (let i = 0; i < 22; i++) {
+    const a = (i / 22) * Math.PI * 2;
+    discPts.push(toWorld([Math.cos(a) * 1.18, 0.12 + Math.sin(a) * 1.18, -4.50]));
   }
-  camSnap = true;
+  batch.push(discPts, [40, 38, 36], { alpha: 0.02 + plane.rpm * 0.06 });
 }
 
-function showEnd() {
-  const s = missionSummary(mission);
-  document.getElementById('endTitle').textContent =
-    mission.finished ? 'Delivered!' : mission.failReason;
-  document.getElementById('endStats').innerHTML =
-    `${s.rings} &nbsp;·&nbsp; ${s.time} &nbsp;·&nbsp; ${s.fuelLeft} &nbsp;·&nbsp; ${s.airframe}` +
-    `<br><span class="total">${s.score} points</span>`;
-  show('endcard', true);
-}
+// --- render ------------------------------------------------------------------------------
 
-let lastTs = performance.now();
-let stallBeepTimer = 0;
-
-function frame(ts) {
-  requestAnimationFrame(frame);
-  let dt = Math.min(0.05, (ts - lastTs) / 1000);
-  lastTs = ts;
-  if (state === 'paused') dt = 0;
-  time += dt;
-
-  if (state === 'flying' && shotParam) {
-    plane.propAngle += dt * 40; // staged scene: prop and clouds live, flight frozen
-  } else if (state === 'flying') {
-    const input = readInput(dt);
-    const env = { wind: windAt(time) };
-    const steps = Math.max(1, Math.round(dt / (1 / 120)));
-    const h = dt / steps;
-    for (let i = 0; i < steps; i++) stepPlane(plane, input, h, env);
-    const events = stepMission(mission, plane, dt, time);
-    for (const ev of events) {
-      if (ev === 'ring') audio.ringChime();
-      else if (ev === 'thump') audio.thump(0.22);
-      else if (ev === 'thump-hard') audio.thump(0.45);
-      else if (ev === 'crash') { audio.thump(0.6); endShownAt = time + 1.4; }
-      else if (ev === 'finished') { audio.fanfare(); endShownAt = time + 1.2; }
-    }
-    if ((mission.finished || mission.failed) && endShownAt && time >= endShownAt) {
-      state = 'ended';
-      endShownAt = 0;
-      showEnd();
-    }
-    if (plane.buffet > 0.45 && time > stallBeepTimer) {
-      audio.stallBeep();
-      stallBeepTimer = time + 0.55;
-    }
-  } else if (state === 'title') {
-    plane.propAngle += dt * 2.2; // idle tick-over on the apron
-  }
-
-  audio.update(plane.rpm, plane.airspeed, state === 'flying' && mission.fuel > 0);
-
-  updateCamera(dt);
-  const ctx = renderer.ctx;
-  renderer.drawSky();
-  const ringStates = RINGS.map((_, i) =>
-    i < mission.nextRing ? 'done' : i === mission.nextRing ? 'next' : 'todo');
-  drawWorld(renderer, time, ringStates);
-  if (!(state === 'flying' && cameraMode === 'cockpit')) {
-    drawPlane(renderer, plane, time);
+function render() {
+  drawSky(ctx, cam);
+  batch.clear();
+  emitSea(batch, cam, simTime);
+  emitTerrain(batch, cam);
+  emitRunway(batch, simTime);
+  emitBuildings(batch, simTime);
+  emitTrees(batch, cam);
+  RINGS.forEach((ring, i) => {
+    const ringState = i < mission.ringIndex ? 'passed'
+      : i === mission.ringIndex ? 'next' : 'upcoming';
+    emitRing(batch, ring, ringState, simTime);
+  });
+  if (!cockpit || state === 'title') {
+    emitShadow(batch, plane);
+    emitPlane(batch, plane, simTime);
   } else {
-    drawPlane(renderer, plane, time, { cockpit: true });
+    emitCockpitNose();
   }
-  renderer.flush();
+  batch.flush(ctx, cam);
+  drawClouds(ctx, cam, CLOUDS, simTime);
+  drawVignette(ctx, viewW, viewH);
 
-  if (state === 'flying' || state === 'ended') {
-    if (cameraMode === 'cockpit' && state === 'flying') {
-      drawCockpit(ctx, renderer.w, renderer.h, plane, mission);
-    }
-    drawHud(ctx, renderer.w, renderer.h, renderer, plane, mission, time,
-      { cockpit: cameraMode === 'cockpit' });
+  if (state !== 'title') {
+    const view = {
+      cockpit,
+      time: simTime,
+      objective: objectiveText(mission, plane),
+      target: targetInfo(mission, plane),
+    };
+    if (cockpit) drawCockpit(ctx, cam, plane, mission, view);
+    drawHUD(ctx, cam, plane, mission, view);
   }
-  if (shotParam) window.__shotReady = true;
 }
 
-if (shotParam) stageShot(Number(shotParam));
+// --- main loop ------------------------------------------------------------------------------
+
+let viewW = 1280, viewH = 720;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  viewW = window.innerWidth;
+  viewH = window.innerHeight;
+  canvas.width = Math.round(viewW * dpr);
+  canvas.height = Math.round(viewH * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+let lastNow = performance.now();
+function frame(nowMs) {
+  requestAnimationFrame(frame);
+  const dt = clamp((nowMs - lastNow) / 1000, 0, 0.05);
+  lastNow = nowMs;
+  if (state !== 'paused') {
+    simTime += dt;
+    if (shotMode) {
+      // Frozen scene, living details: prop turns, lights pulse.
+      plane.propAngle += plane.rpm * 95 * dt;
+    } else if (state === 'playing' || state === 'done') {
+      simulate(dt);
+    }
+    audio.update(plane, simTime);
+  }
+  updateCamera(dt);
+  render();
+}
 requestAnimationFrame(frame);

@@ -1,368 +1,531 @@
-// world.js — the island: seeded terrain, sea, runway, delivery rings,
-// trees, airfield buildings and clouds. Everything is generated in code;
-// the same seed builds the same island every flight.
+// world.js — the archipelago: seeded terrain, sea, runway, buildings,
+// trees, delivery rings and clouds.
+//
+// Everything is generated from one seed, so the island is identical on
+// every load and in every screenshot. Terrain colours and sun shading are
+// baked once at startup; per frame we only cull and hand polygons to the
+// batch. heightAt() is the single source of truth shared by the visuals
+// and the flight physics, including the flattened runway bench.
 
-import { box, css, mix, norm, shade, SUN_DIR } from './render3d.js';
+import {
+  vadd, vsub, vscale, vcross, vnorm, clamp, lerp, shade, faceNormal, SUN_DIR,
+} from './render3d.js';
+
+// --- deterministic random + value noise -------------------------------------
 
 function mulberry32(seed) {
   let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-const rand = mulberry32(20261219);
-const perm = new Uint8Array(512);
-{
-  const p = [...Array(256).keys()];
-  for (let i = 255; i > 0; i--) { const j = (rand() * (i + 1)) | 0; [p[i], p[j]] = [p[j], p[i]]; }
-  for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
+const rng = mulberry32(20261219);
+
+function hash2(ix, iz) {
+  let h = Math.imul(ix, 374761393) + Math.imul(iz, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
 }
-function lattice(ix, iz) { return perm[(perm[ix & 255] + iz) & 255] / 255; }
+
 function smooth(t) { return t * t * (3 - 2 * t); }
+
 function valueNoise(x, z) {
   const ix = Math.floor(x), iz = Math.floor(z);
-  const fx = smooth(x - ix), fz = smooth(z - iz);
-  const a = lattice(ix, iz), b = lattice(ix + 1, iz);
-  const c = lattice(ix, iz + 1), d = lattice(ix + 1, iz + 1);
-  return a + (b - a) * fx + (c - a) * fz + (a - b - c + d) * fx * fz;
+  const fx = x - ix, fz = z - iz;
+  const a = hash2(ix, iz), b = hash2(ix + 1, iz);
+  const c = hash2(ix, iz + 1), d = hash2(ix + 1, iz + 1);
+  const ux = smooth(fx), uz = smooth(fz);
+  return lerp(lerp(a, b, ux), lerp(c, d, ux), uz);
 }
+
 function fbm(x, z, octaves) {
-  let sum = 0, amp = 0.5, freq = 1;
+  let sum = 0, amp = 0.5, freq = 1, norm = 0;
   for (let i = 0; i < octaves; i++) {
     sum += amp * valueNoise(x * freq, z * freq);
-    amp *= 0.5; freq *= 2.03;
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2.03;
   }
-  return sum;
+  return sum / norm;
 }
 
-export const WORLD_SIZE = 5400;
-const N = 109; // grid points per side (50 m cells)
-const CELL = WORLD_SIZE / (N - 1);
+// --- island height field ------------------------------------------------------
 
-export const RUNWAY = {
-  x: 140, z: 860, y: 26, yaw: 0, // strip runs north-south, land heading north
-  length: 760, width: 46,
-};
-RUNWAY.start = [RUNWAY.x, RUNWAY.y, RUNWAY.z + RUNWAY.length / 2 - 60];
+// Main island plus three islets. cx/cz centre, r radius, h height scale.
+const ISLANDS = [
+  { cx: 0, cz: 0, r: 1260, h: 1.0 },
+  { cx: -1780, cz: -980, r: 430, h: 0.34 },
+  { cx: 1520, cz: -1420, r: 540, h: 0.46 },
+  { cx: 1900, cz: 980, r: 400, h: 0.30 },
+  { cx: -1560, cz: 1380, r: 480, h: 0.38 },
+];
 
 function rawHeight(x, z) {
-  // Main island, peak to the north-west; a smaller sister island north-east.
-  const dMain = Math.hypot(x + 250, z + 350) / 2050;
-  const fallMain = Math.max(0, 1 - dMain * dMain);
-  const hills = fbm(x / 620 + 7.3, z / 620 + 2.9, 5);
-  const ridge = Math.pow(fbm(x / 1500 + 1.7, z / 1500 + 8.4, 3), 2.2);
-  let h = -14 + fallMain * (46 + hills * 150 + ridge * 560);
-  const dSis = Math.hypot(x - 1750, z + 1250) / 780;
-  const fallSis = Math.max(0, 1 - dSis * dSis);
-  h = Math.max(h, -14 + fallSis * (30 + fbm(x / 420 + 4.1, z / 420 + 6.6, 4) * 190));
-  const dIslet = Math.hypot(x + 1650, z - 1150) / 430;
-  const fallIslet = Math.max(0, 1 - dIslet * dIslet);
-  h = Math.max(h, -14 + fallIslet * (16 + fbm(x / 300 + 9.2, z / 300 + 3.3, 3) * 70));
-  return h;
-}
-
-function shapedHeight(x, z) {
-  let h = rawHeight(x, z);
-  // Flatten a capsule around the runway and apron.
-  const dx = Math.abs(x - RUNWAY.x);
-  const dz = Math.max(0, Math.abs(z - RUNWAY.z) - RUNWAY.length / 2);
-  const dStrip = Math.hypot(Math.max(0, dx - 70), dz);
-  const t = smooth(Math.min(1, Math.max(0, (dStrip - 40) / 300)));
-  h = RUNWAY.y + (h - RUNWAY.y) * t;
-  return h;
-}
-
-const heights = new Float32Array(N * N);
-for (let iz = 0; iz < N; iz++) {
-  for (let ix = 0; ix < N; ix++) {
-    heights[iz * N + ix] = shapedHeight(-WORLD_SIZE / 2 + ix * CELL, -WORLD_SIZE / 2 + iz * CELL);
+  let h = -14; // sea floor
+  for (const isl of ISLANDS) {
+    const dx = x - isl.cx, dz = z - isl.cz;
+    const dist = Math.hypot(dx, dz);
+    // Wobble the shoreline with low-frequency noise.
+    const wobble = (fbm(x * 0.0009 + isl.cx * 0.01, z * 0.0009, 3) - 0.5) * 0.34;
+    const d = dist / isl.r + wobble;
+    if (d >= 1.15) continue;
+    const profile = Math.pow(Math.max(0, 1 - d * d), 1.32);
+    const ridge = 1 - Math.abs(2 * fbm(x * 0.0019 + 7.3, z * 0.0019 - 2.1, 4) - 1);
+    const detail = fbm(x * 0.006, z * 0.006, 3);
+    // Push the high ground toward the north-east of the main island.
+    const peakBias = isl.h === 1
+      ? 1 + 0.38 * Math.exp(-(((x - 280) ** 2) + ((z + 380) ** 2)) / (2 * 620 * 620))
+      : 1;
+    const islandH = profile * (88 + 128 * ridge * ridge + 30 * detail) * isl.h * peakBias - 6;
+    h = Math.max(h, islandH);
   }
+  return h;
+}
+
+// --- runway -------------------------------------------------------------------
+
+export const RUNWAY = {
+  cx: 880, cz: 420,          // centre
+  length: 460, width: 30,
+  elev: 14,
+  heading: 0,                // north
+};
+const RW_HALF_L = RUNWAY.length / 2;
+const RW_HALF_W = RUNWAY.width / 2;
+
+function runwayBlend(x, z) {
+  // 1 on the strip, easing to 0 across a generous bench so the airfield
+  // sits in the hillside instead of floating on a cliff.
+  const dx = Math.max(0, Math.abs(x - RUNWAY.cx) - RW_HALF_W);
+  const dz = Math.max(0, Math.abs(z - RUNWAY.cz) - RW_HALF_L);
+  const outside = Math.hypot(dx, dz);
+  const t = clamp(1 - outside / 175, 0, 1);
+  return smooth(t);
 }
 
 export function heightAt(x, z) {
-  const gx = (x + WORLD_SIZE / 2) / CELL;
-  const gz = (z + WORLD_SIZE / 2) / CELL;
-  if (gx < 0 || gz < 0 || gx > N - 1 || gz > N - 1) return -12;
-  const ix = Math.min(N - 2, Math.floor(gx)), iz = Math.min(N - 2, Math.floor(gz));
-  const fx = gx - ix, fz = gz - iz;
-  const a = heights[iz * N + ix], b = heights[iz * N + ix + 1];
-  const c = heights[(iz + 1) * N + ix], d = heights[(iz + 1) * N + ix + 1];
-  return a + (b - a) * fx + (c - a) * fz + (a - b - c + d) * fx * fz;
+  const raw = rawHeight(x, z);
+  const b = runwayBlend(x, z);
+  return b > 0 ? lerp(raw, RUNWAY.elev, b) : raw;
 }
 
-export function onRunway(x, z, margin = 0) {
-  return Math.abs(x - RUNWAY.x) <= RUNWAY.width / 2 + margin &&
-    Math.abs(z - RUNWAY.z) <= RUNWAY.length / 2 + margin;
+export function groundInfo(x, z) {
+  const onStrip =
+    Math.abs(x - RUNWAY.cx) <= RW_HALF_W + 4 &&
+    Math.abs(z - RUNWAY.cz) <= RW_HALF_L + 6;
+  const y = heightAt(x, z);
+  if (onStrip) return { y: RUNWAY.elev, kind: 'runway' };
+  if (y <= 0.4) return { y: 0, kind: 'sea' };
+  return { y, kind: 'land' };
 }
 
-// Eight delivery rings around the island, in course order.
-export const RINGS = [
-  { pos: [140, 150, -60], yaw: 0 },
-  { pos: [-420, 210, -760], yaw: -0.6 },
-  { pos: [-1150, 300, -1150], yaw: -1.5 },
-  { pos: [-1550, 190, -250], yaw: -2.6 },
-  { pos: [-980, 130, 620], yaw: -3.6 },
-  { pos: [-60, 110, 1280], yaw: -4.4 },
-  { pos: [880, 170, 980], yaw: -5.3 },
-  { pos: [760, 230, 60], yaw: -6.0 },
-].map((r) => ({ ...r, radius: 27 }));
+// Where a run begins: south end of the strip, facing north.
+export const START = {
+  x: RUNWAY.cx, y: RUNWAY.elev, z: RUNWAY.cz + RW_HALF_L - 55, heading: 0,
+};
+
+// --- terrain mesh (baked colours) ----------------------------------------------
+
+const GRID_EXTENT = 2340;
+const GRID_STEP = 52;
+const GRID_N = Math.round((GRID_EXTENT * 2) / GRID_STEP); // cells per side
+
+function terrainColour(h, slope, jitter) {
+  // Height-and-slope palette, warm in the evening light.
+  let c;
+  if (h < -3) c = [30, 84, 104];            // deep shallows
+  else if (h < 0.5) c = [88, 142, 138];     // lagoon sand
+  else if (h < 3) c = [228, 204, 154];      // beach
+  else if (h < 34) c = [114, 170, 88];      // low meadow
+  else if (h < 110) c = [92, 150, 80];      // green slopes
+  else if (h < 195) c = [126, 152, 88];     // dry high grass
+  else if (h < 260) c = [148, 134, 104];    // scrub and stone
+  else c = [174, 164, 152];                 // bare summit
+  if (slope > 0.55 && h > 4) c = [134, 120, 106];       // cliffs
+  else if (slope > 0.38 && h > 42) c = [140, 132, 106];
+  const j = 0.965 + jitter * 0.07;
+  return [c[0] * j, c[1] * j, c[2] * j];
+}
+
+const terrainCells = [];
+{
+  const verts = [];
+  for (let iz = 0; iz <= GRID_N; iz++) {
+    for (let ix = 0; ix <= GRID_N; ix++) {
+      const x = -GRID_EXTENT + ix * GRID_STEP;
+      const z = -GRID_EXTENT + iz * GRID_STEP;
+      verts.push([x, heightAt(x, z), z]);
+    }
+  }
+  const at = (ix, iz) => verts[iz * (GRID_N + 1) + ix];
+  for (let iz = 0; iz < GRID_N; iz++) {
+    for (let ix = 0; ix < GRID_N; ix++) {
+      const a = at(ix, iz), b = at(ix + 1, iz), c = at(ix + 1, iz + 1), d = at(ix, iz + 1);
+      if (Math.max(a[1], b[1], c[1], d[1]) < -5.5) continue; // sea quad covers it
+      const cx = (a[0] + c[0]) / 2, cz = (a[2] + c[2]) / 2;
+      const mkTri = (p, q, r) => {
+        const n = faceNormal([p, q, r]);
+        const h = (p[1] + q[1] + r[1]) / 3;
+        const slope = 1 - Math.abs(n[1]);
+        const col = shade(terrainColour(h, slope, hash2(ix * 3 + (p === a ? 0 : 1), iz * 3)), n);
+        return { pts: [p, q, r], color: col };
+      };
+      terrainCells.push({ cx, cz, tris: [mkTri(a, b, c), mkTri(a, c, d)] });
+    }
+  }
+}
+
+export function emitTerrain(batch, cam) {
+  const fwd = cam.basis.fwd;
+  for (const cell of terrainCells) {
+    const dx = cell.cx - cam.pos[0], dz = cell.cz - cam.pos[2];
+    const distSq = dx * dx + dz * dz;
+    if (distSq > 2750 * 2750) continue;
+    // Skip cells well behind the camera (keep nearby ones for banking views).
+    if (distSq > 260 * 260 && dx * fwd[0] + dz * fwd[2] < -140) continue;
+    for (const tri of cell.tris) batch.push(tri.pts, tri.color);
+  }
+}
+
+// --- sea ------------------------------------------------------------------------
+
+export function emitSea(batch, cam, time) {
+  const deep = shade([22, 76, 106], [0, 1, 0]);
+  // A grid of quads centred on the camera, so distance fog grades across
+  // the water instead of flattening one giant polygon to haze colour.
+  const CELL = 450, HALF = 13;
+  const cx = Math.round(cam.pos[0] / CELL) * CELL;
+  const cz = Math.round(cam.pos[2] / CELL) * CELL;
+  for (let i = -HALF; i < HALF; i++) {
+    for (let j = -HALF; j < HALF; j++) {
+      const x0 = cx + i * CELL, z0 = cz + j * CELL;
+      batch.push([
+        [x0, 0, z0], [x0 + CELL, 0, z0],
+        [x0 + CELL, 0, z0 + CELL], [x0, 0, z0 + CELL],
+      ], deep);
+    }
+  }
+  // Sun glitter path: a warm translucent streak toward the sun azimuth,
+  // gently shimmering. It sells the golden hour on the water.
+  const az = Math.atan2(SUN_DIR[0], -SUN_DIR[2]);
+  const dir = [Math.sin(az), 0, -Math.cos(az)];
+  const side = [dir[2], 0, -dir[0]];
+  const shimmer = 0.095 + 0.028 * Math.sin(time * 1.7);
+  for (let i = 0; i < 3; i++) {
+    const near = 260 + i * 950, far = near + 1150;
+    const wNear = 190 + i * 260, wFar = wNear + 340;
+    const cN = vadd([cam.pos[0], 0.25, cam.pos[2]], vscale(dir, near));
+    const cF = vadd([cam.pos[0], 0.25, cam.pos[2]], vscale(dir, far));
+    batch.push([
+      vadd(cN, vscale(side, -wNear)), vadd(cN, vscale(side, wNear)),
+      vadd(cF, vscale(side, wFar)), vadd(cF, vscale(side, -wFar)),
+    ], [255, 186, 116], { alpha: shimmer * (1 - i * 0.24), noFog: true });
+  }
+}
+
+// --- runway, apron, lights -------------------------------------------------------
+
+const ASPHALT = [62, 64, 70];
+const CONCRETE = [148, 146, 140];
+const PAINT = [240, 238, 230];
+
+function flatQuad(batch, cx, cy, cz, hx, hz, colour, opts) {
+  batch.pushLit([
+    [cx - hx, cy, cz - hz], [cx + hx, cy, cz - hz],
+    [cx + hx, cy, cz + hz], [cx - hx, cy, cz + hz],
+  ], colour, opts);
+}
+
+export function emitRunway(batch, time) {
+  const { cx, cz, elev } = RUNWAY;
+  const y = elev + 0.14;
+  // Shoulder and strip.
+  flatQuad(batch, cx, y - 0.05, cz, RW_HALF_W + 7, RW_HALF_L + 10, [128, 124, 112]);
+  flatQuad(batch, cx, y, cz, RW_HALF_W, RW_HALF_L, ASPHALT);
+  // Apron and taxiway toward the hangar (east side).
+  flatQuad(batch, cx + 78, y - 0.04, cz + 96, 52, 44, CONCRETE);
+  flatQuad(batch, cx + 40, y - 0.03, cz + 96, 26, 7, CONCRETE);
+  // Edge lines.
+  flatQuad(batch, cx - RW_HALF_W + 1.1, y + 0.03, cz, 0.55, RW_HALF_L - 4, PAINT);
+  flatQuad(batch, cx + RW_HALF_W - 1.1, y + 0.03, cz, 0.55, RW_HALF_L - 4, PAINT);
+  // Centreline dashes.
+  for (let z = cz - RW_HALF_L + 26; z < cz + RW_HALF_L - 20; z += 34) {
+    flatQuad(batch, cx, y + 0.03, z, 0.7, 8.5, PAINT);
+  }
+  // Threshold piano keys at both ends.
+  for (const endSign of [-1, 1]) {
+    const z0 = cz + endSign * (RW_HALF_L - 13);
+    for (let i = -3; i <= 3; i++) {
+      if (i === 0) continue;
+      flatQuad(batch, cx + i * 3.6, y + 0.03, z0, 1.15, 9, PAINT);
+    }
+    // Touchdown-zone bars.
+    const z1 = cz + endSign * (RW_HALF_L - 62);
+    flatQuad(batch, cx - 6.5, y + 0.03, z1, 1.6, 11, PAINT);
+    flatQuad(batch, cx + 6.5, y + 0.03, z1, 1.6, 11, PAINT);
+  }
+  // Edge lights, gently pulsing amber.
+  const glow = 0.75 + 0.25 * Math.sin(time * 2.4);
+  const lamp = [255 * glow + 40, 190 * glow + 30, 90];
+  for (let z = cz - RW_HALF_L; z <= cz + RW_HALF_L; z += 46) {
+    for (const s of [-1, 1]) {
+      const lx = cx + s * (RW_HALF_W + 3.2);
+      batch.pushBox(lx, elev + 0.55, z, 0.45, 0.55, 0.45, 0,
+        { top: lamp, side: lamp, end: lamp });
+    }
+  }
+  // PAPI lights beside the south threshold: two white, two red = on glidepath.
+  const papiZ = cz + RW_HALF_L - 74;
+  const papiCols = [[255, 244, 220], [255, 244, 220], [255, 70, 55], [255, 70, 55]];
+  for (let i = 0; i < 4; i++) {
+    const col = papiCols[i];
+    batch.pushBox(cx - RW_HALF_W - 9 - i * 4.4, elev + 0.7, papiZ, 1.1, 0.7, 0.8, 0,
+      { top: col, side: col, end: col });
+  }
+}
+
+// --- buildings -------------------------------------------------------------------
+
+function prismRoof(batch, cx, cy, cz, hx, hz, rise, colour) {
+  // Gabled roof, ridge along z.
+  const a = [cx - hx, cy, cz - hz], b = [cx + hx, cy, cz - hz];
+  const c = [cx + hx, cy, cz + hz], d = [cx - hx, cy, cz + hz];
+  const r1 = [cx, cy + rise, cz - hz], r2 = [cx, cy + rise, cz + hz];
+  batch.pushLit([a, r1, r2, d], colour);
+  batch.pushLit([r1, b, c, r2], colour);
+  batch.pushLit([a, b, r1], colour);
+  batch.pushLit([c, d, r2], colour);
+}
+
+export function emitBuildings(batch, time) {
+  const { cx, cz, elev } = RUNWAY;
+  // Hangar east of the apron, big door facing the strip.
+  const hx = cx + 118, hz = cz + 96;
+  batch.pushBox(hx, elev + 7, hz, 21, 7, 27, 0,
+    { top: [150, 92, 66], side: [196, 178, 152], end: [186, 166, 140] });
+  prismRoof(batch, hx, elev + 14, hz, 22.5, 28.5, 6.5, [138, 76, 58]);
+  batch.pushLit([
+    [hx - 21.2, elev + 0.2, hz - 17], [hx - 21.2, elev + 0.2, hz + 17],
+    [hx - 21.2, elev + 11.5, hz + 17], [hx - 21.2, elev + 11.5, hz - 17],
+  ], [74, 82, 92]);
+  // Mail crates and barrels on the apron.
+  const crateCols = [[176, 132, 84], [150, 110, 70], [196, 152, 96]];
+  for (let i = 0; i < 7; i++) {
+    const px = cx + 52 + (i % 3) * 6.5, pz = cz + 66 + Math.floor(i / 3) * 7;
+    batch.pushBox(px, elev + 1.5, pz, 2.4, 1.5, 2.4, i * 0.4,
+      { top: crateCols[i % 3], side: crateCols[(i + 1) % 3], end: crateCols[i % 3] });
+  }
+  // Control tower with a glass cab and a blinking beacon.
+  const tx = cx + 92, tz = cz - 128;
+  batch.pushBox(tx, elev + 11, tz, 4.6, 11, 4.6, 0,
+    { top: [210, 198, 178], side: [202, 188, 166], end: [192, 178, 156] });
+  batch.pushBox(tx, elev + 24.5, tz, 6.4, 2.6, 6.4, 0,
+    { top: [70, 84, 96], side: [96, 150, 172], end: [84, 136, 160] });
+  batch.pushBox(tx, elev + 28, tz, 7.2, 0.8, 7.2, 0,
+    { top: [120, 66, 52], side: [110, 60, 48], end: [110, 60, 48] });
+  const beaconOn = Math.sin(time * 2.6) > 0.25;
+  const beacon = beaconOn ? [255, 80, 60] : [120, 44, 36];
+  batch.pushBox(tx, elev + 30.4, tz, 0.9, 1.1, 0.9, 0,
+    { top: beacon, side: beacon, end: beacon });
+  // Fuel shed and a windsock that streams with the evening breeze.
+  batch.pushBox(cx + 66, elev + 3.2, cz - 60, 8, 3.2, 6, 0.2,
+    { top: [110, 116, 120], side: [168, 160, 144], end: [158, 150, 134] });
+  const wx = cx - RW_HALF_W - 16, wz = cz + 40;
+  batch.pushBox(wx, elev + 5, wz, 0.28, 5, 0.28, 0,
+    { top: [220, 220, 220], side: [200, 200, 200], end: [200, 200, 200] });
+  const sockDir = [0.82, -0.10 + 0.05 * Math.sin(time * 3.1), 0.45];
+  const sockBase = [wx, elev + 9.6, wz];
+  const sockTip = vadd(sockBase, vscale(vnorm(sockDir), 7.5));
+  const sockSide = vscale(vnorm(vcross(sockDir, [0, 1, 0])), 1.15);
+  batch.pushLit([
+    vadd(sockBase, sockSide), vsub(sockBase, sockSide), sockTip,
+  ], [244, 122, 44]);
+
+  // Village on the south coast: whitewashed houses, terracotta roofs.
+  const houses = [
+    [-330, 1010], [-268, 1052], [-205, 1006], [-150, 1064], [-96, 1018],
+    [-372, 1088], [-232, 1120], [-120, 1112], [-300, 950], [-176, 946],
+  ];
+  houses.forEach(([px, pz], i) => {
+    const gy = Math.max(2, heightAt(px, pz));
+    const w = 9 + (i % 3) * 2.5, d = 8 + (i % 4) * 1.6, hgt = 4.5 + (i % 3);
+    const yaw = (i * 0.37) % 1.2 - 0.6;
+    batch.pushBox(px, gy + hgt / 2, pz, w / 2, hgt / 2, d / 2, yaw,
+      { top: [236, 228, 210], side: [240, 232, 214], end: [228, 218, 198] });
+    // Roof as a shallow pyramid cap (rotated with the house).
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    const corner = (lx, lz) => [px + lx * c + lz * s, gy + hgt, pz - lx * s + lz * c];
+    const apex = [px, gy + hgt + 3.4, pz];
+    const cs = [corner(-w / 2 - 0.8, -d / 2 - 0.8), corner(w / 2 + 0.8, -d / 2 - 0.8),
+      corner(w / 2 + 0.8, d / 2 + 0.8), corner(-w / 2 - 0.8, d / 2 + 0.8)];
+    for (let k = 0; k < 4; k++) {
+      batch.pushLit([cs[k], cs[(k + 1) % 4], apex], [178, 92, 64]);
+    }
+  });
+
+  // Lighthouse on the west point, red and white bands.
+  const lx = -1135, lz = -318;
+  const baseY = Math.max(3, heightAt(lx, lz));
+  const bands = [[240, 238, 232], [206, 64, 52], [240, 238, 232], [206, 64, 52]];
+  for (let i = 0; i < 4; i++) {
+    const r = 6.4 - i * 0.75;
+    batch.pushBox(lx, baseY + 5 + i * 9.5, lz, r * 0.72, 4.9, r * 0.72, Math.PI / 4,
+      { top: bands[i], side: bands[i], end: bands[i] });
+  }
+  batch.pushBox(lx, baseY + 45.5, lz, 3.4, 2.6, 3.4, 0,
+    { top: [60, 64, 72], side: [255, 226, 150], end: [255, 214, 130] });
+  batch.pushBox(lx, baseY + 49.6, lz, 4.1, 1.2, 4.1, 0,
+    { top: [52, 56, 64], side: [52, 56, 64], end: [52, 56, 64] });
+}
+
+// --- trees ------------------------------------------------------------------------
 
 const trees = [];
 {
-  const tr = mulberry32(777);
-  for (let i = 0; i < 2600 && trees.length < 1500; i++) {
-    const x = (tr() - 0.5) * WORLD_SIZE * 0.92;
-    const z = (tr() - 0.5) * WORLD_SIZE * 0.92;
+  let placed = 0, guard = 0;
+  while (placed < 1100 && guard++ < 14000) {
+    const x = (rng() * 2 - 1) * 2100;
+    const z = (rng() * 2 - 1) * 2100;
     const h = heightAt(x, z);
-    if (h < 5 || h > 210) continue;
-    const slope = Math.abs(heightAt(x + 26, z) - h) + Math.abs(heightAt(x, z + 26) - h);
-    if (slope > 15) continue;
-    if (onRunway(x, z, 130)) continue;
-    trees.push({ x, z, y: h, s: 0.8 + tr() * 0.9, tone: tr() });
-  }
-}
-
-const clouds = [];
-{
-  const cr = mulberry32(4242);
-  for (let i = 0; i < 46; i++) {
-    const ang = cr() * Math.PI * 2;
-    const dist = 700 + cr() * 2600;
-    clouds.push({
-      x: Math.cos(ang) * dist, z: Math.sin(ang) * dist,
-      y: 640 + cr() * 360, size: 210 + cr() * 380, speed: 2 + cr() * 3,
+    if (h < 3.5 || h > 118) continue;
+    const slope = Math.abs(heightAt(x + 14, z) - h) + Math.abs(heightAt(x, z + 14) - h);
+    if (slope > 13) continue;
+    if (runwayBlend(x, z) > 0.02) continue;
+    trees.push({
+      x, y: h, z,
+      scale: 0.8 + rng() * 0.9,
+      tint: rng(),
+      lean: (rng() - 0.5) * 0.14,
     });
+    placed++;
   }
 }
 
-function cloudSprite() {
-  const c = document.createElement('canvas');
-  c.width = 256; c.height = 128;
-  const g = c.getContext('2d');
-  const cr = mulberry32(99);
-  for (let i = 0; i < 26; i++) {
-    const x = 34 + cr() * 188, y = 52 + cr() * 34, r = 20 + cr() * 34;
-    const grad = g.createRadialGradient(x, y, 0, x, y, r);
-    grad.addColorStop(0, 'rgba(255,244,230,0.55)');
-    grad.addColorStop(0.7, 'rgba(255,232,214,0.28)');
-    grad.addColorStop(1, 'rgba(255,232,214,0)');
-    g.fillStyle = grad;
-    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
-  }
-  return c;
-}
-let cloudImg = null;
+const TREE_GREENS = [[52, 104, 58], [66, 122, 62], [44, 92, 62], [84, 132, 66]];
 
-const LAND = {
-  seabed: [38, 84, 96], shallow: [86, 150, 148], sand: [226, 198, 146],
-  grass: [74, 136, 62], grassDry: [138, 148, 74], forest: [44, 94, 52],
-  rock: [128, 116, 108], snow: [240, 242, 246],
-};
-
-function landColor(h, slope, x, z) {
-  const n = valueNoise(x / 190 + 3.1, z / 190 + 8.8);
-  if (h < -3) return LAND.seabed;
-  if (h < 1.2) return mix(LAND.shallow, LAND.sand, (h + 3) / 4.2);
-  if (h < 4) return LAND.sand;
-  let base = mix(LAND.grass, LAND.grassDry, n);
-  if (h > 60 && n > 0.42) base = mix(base, LAND.forest, 0.55);
-  if (h > 210) base = mix(base, LAND.rock, Math.min(1, (h - 210) / 130));
-  if (h > 380) base = mix(base, LAND.snow, Math.min(1, (h - 380) / 90));
-  if (slope > 0.62) base = mix(base, LAND.rock, Math.min(0.85, (slope - 0.62) * 1.6));
-  return base;
-}
-
-function drawTerrain(r) {
-  const cam = r.cam.pos;
-  const passes = [
-    { step: 1, maxDist: 980 },
-    { step: 2, maxDist: 2750 },
-  ];
-  for (const { step, maxDist } of passes) {
-    const cell = CELL * step;
-    const minIx = Math.max(0, Math.floor((cam[0] - maxDist + WORLD_SIZE / 2) / CELL));
-    const maxIx = Math.min(N - 1 - step, Math.ceil((cam[0] + maxDist + WORLD_SIZE / 2) / CELL));
-    const minIz = Math.max(0, Math.floor((cam[2] - maxDist + WORLD_SIZE / 2) / CELL));
-    const maxIz = Math.min(N - 1 - step, Math.ceil((cam[2] + maxDist + WORLD_SIZE / 2) / CELL));
-    for (let iz = minIz; iz <= maxIz; iz += step) {
-      for (let ix = minIx; ix <= maxIx; ix += step) {
-        const x0 = -WORLD_SIZE / 2 + ix * CELL;
-        const z0 = -WORLD_SIZE / 2 + iz * CELL;
-        const cx = x0 + cell / 2, cz = z0 + cell / 2;
-        const dist = Math.hypot(cx - cam[0], cz - cam[2]);
-        if (dist > maxDist) continue;
-        if (step === 2 && dist < 900) continue; // fine pass covers the middle
-        const h00 = heights[iz * N + ix], h10 = heights[iz * N + ix + step];
-        const h01 = heights[(iz + step) * N + ix], h11 = heights[(iz + step) * N + ix + step];
-        const hAvg = (h00 + h10 + h01 + h11) / 4;
-        if (hAvg < -9) continue; // deep seabed hides under the sea plane
-        const slope = Math.max(Math.abs(h10 - h00), Math.abs(h01 - h00)) / cell;
-        const nrm = norm([-(h10 - h00) / cell, 1, -(h01 - h00) / cell]);
-        const col = shade(landColor(hAvg, slope, cx, cz), nrm);
-        const p00 = [x0, h00, z0], p10 = [x0 + cell, h10, z0];
-        const p01 = [x0, h01, z0 + cell], p11 = [x0 + cell, h11, z0 + cell];
-        r.poly([p00, p10, p11], col);
-        r.poly([p00, p11, p01], col);
-      }
+export function emitTrees(batch, cam) {
+  for (const t of trees) {
+    const dx = t.x - cam.pos[0], dz = t.z - cam.pos[2];
+    const distSq = dx * dx + dz * dz;
+    if (distSq > 1150 * 1150) continue;
+    const s = t.scale;
+    const trunkH = 3.2 * s, canopyH = 11.5 * s, r = 3.6 * s;
+    const apex = [t.x + t.lean * canopyH, t.y + trunkH + canopyH, t.z];
+    const baseY = t.y + trunkH;
+    const green = TREE_GREENS[(t.tint * 4) | 0];
+    // Three-sided cone canopy; winding gives each face its own shading.
+    for (let k = 0; k < 3; k++) {
+      const a1 = (k / 3) * Math.PI * 2 + t.tint * 2.1;
+      const a2 = ((k + 1) / 3) * Math.PI * 2 + t.tint * 2.1;
+      batch.pushLit([
+        [t.x + Math.cos(a1) * r, baseY, t.z + Math.sin(a1) * r],
+        [t.x + Math.cos(a2) * r, baseY, t.z + Math.sin(a2) * r],
+        apex,
+      ], green);
     }
+    batch.pushLit([
+      [t.x - 0.5 * s, t.y, t.z], [t.x + 0.5 * s, t.y, t.z],
+      [t.x + 0.35 * s, baseY + 1, t.z], [t.x - 0.35 * s, baseY + 1, t.z],
+    ], [96, 72, 52]);
   }
 }
 
-function drawSea(r, time) {
-  const S = 9000;
-  const seaCol = shade([26, 92, 114], [0, 1, 0]);
-  r.poly([[-S, 0, -S], [S, 0, -S], [S, 0, S], [-S, 0, S]], seaCol);
-  // Sun glitter: twinkling points on the water toward the sun azimuth.
-  const cam = r.cam.pos;
-  const az = Math.atan2(-SUN_DIR[0], -SUN_DIR[2]);
-  const gr = mulberry32(31337);
-  for (let i = 0; i < 130; i++) {
-    const dist = 260 + gr() * 2400;
-    const spread = (gr() - 0.5) * 0.5;
-    const a = az + spread;
-    const x = cam[0] + Math.sin(a) * dist;
-    const z = cam[2] - Math.cos(a) * dist;
-    if (heightAt(x, z) > -1) continue;
-    const tw = 0.5 + 0.5 * Math.sin(time * 2.6 + i * 1.7);
-    r.glow([x, 0.6, z], 5 + gr() * 9, [255, 206, 140], 0.16 + 0.3 * tw);
-  }
+// --- delivery rings -----------------------------------------------------------------
+
+export const RING_RADIUS = 17;
+
+// The evening circuit: north up the coast, around the island, home from
+// the east. Heights vary so the run mixes climbs, descents and low passes.
+export const RINGS = [
+  { pos: [880, 122, -430] },
+  { pos: [430, 168, -985] },
+  { pos: [-380, 238, -885] },
+  { pos: [-1090, 142, -295] },
+  { pos: [-825, 188, 525] },
+  { pos: [-185, 132, 1085] },
+  { pos: [565, 208, 1025] },
+  { pos: [1185, 126, 255] },
+];
+
+// Ring facing: normal along the circuit direction through the ring.
+for (let i = 0; i < RINGS.length; i++) {
+  const prev = i === 0 ? [START.x, 90, START.z] : RINGS[i - 1].pos;
+  const next = i === RINGS.length - 1
+    ? [RUNWAY.cx, RUNWAY.elev + 40, RUNWAY.cz + 320]
+    : RINGS[i + 1].pos;
+  RINGS[i].normal = vnorm(vsub(next, prev));
+  RINGS[i].u = vnorm(vcross([0, 1, 0], RINGS[i].normal));
+  RINGS[i].v = vcross(RINGS[i].normal, RINGS[i].u);
 }
 
-function drawRunway(r, time) {
-  const { x, z, y, length: L, width: W } = RUNWAY;
-  const top = y + 0.35;
-  const asphalt = shade([52, 54, 60], [0, 1, 0]);
-  r.poly([[x - W / 2, top, z - L / 2], [x + W / 2, top, z - L / 2],
-          [x + W / 2, top, z + L / 2], [x - W / 2, top, z + L / 2]], asphalt);
-  const paint = [238, 236, 228];
-  // Centreline dashes
-  for (let d = -L / 2 + 40; d < L / 2 - 40; d += 64) {
-    r.poly([[x - 0.9, top + 0.06, z + d], [x + 0.9, top + 0.06, z + d],
-            [x + 0.9, top + 0.06, z + d + 34], [x - 0.9, top + 0.06, z + d + 34]],
-      shade(paint, [0, 1, 0]));
-  }
-  // Threshold bars at both ends
-  for (const end of [-1, 1]) {
-    for (let i = -3; i <= 3; i++) {
-      if (i === 0) continue;
-      const bx = x + i * 5.6;
-      const bz = z + end * (L / 2 - 26);
-      r.poly([[bx - 1.6, top + 0.06, bz - 15], [bx + 1.6, top + 0.06, bz - 15],
-              [bx + 1.6, top + 0.06, bz + 15], [bx - 1.6, top + 0.06, bz + 15]],
-        shade(paint, [0, 1, 0]));
+// state: 'next' | 'upcoming' | 'passed'
+export function emitRing(batch, ring, state, time) {
+  const pulse = 0.5 + 0.5 * Math.sin(time * 3.2);
+  let colour, alpha;
+  if (state === 'next') { colour = [255, 196 + pulse * 40, 64]; alpha = 1; }
+  else if (state === 'passed') { colour = [110, 220, 150]; alpha = 0.30; }
+  else { colour = [84, 214, 205]; alpha = 0.55; }
+  const SEG = 20, TUBE = 5, tubeR = state === 'next' ? 1.35 : 1.05;
+  const ringPoint = (a, b) => {
+    const centre = vadd(ring.pos,
+      vadd(vscale(ring.u, Math.cos(a) * RING_RADIUS),
+        vscale(ring.v, Math.sin(a) * RING_RADIUS)));
+    const radial = vadd(vscale(ring.u, Math.cos(a)), vscale(ring.v, Math.sin(a)));
+    return vadd(centre,
+      vadd(vscale(radial, Math.cos(b) * tubeR), vscale(ring.normal, Math.sin(b) * tubeR)));
+  };
+  for (let i = 0; i < SEG; i++) {
+    const a1 = (i / SEG) * Math.PI * 2, a2 = ((i + 1) / SEG) * Math.PI * 2;
+    for (let j = 0; j < TUBE; j++) {
+      const b1 = (j / TUBE) * Math.PI * 2, b2 = ((j + 1) / TUBE) * Math.PI * 2;
+      const quad = [ringPoint(a1, b1), ringPoint(a2, b1), ringPoint(a2, b2), ringPoint(a1, b2)];
+      // Emissive: shade lightly so the tube still reads as round.
+      const n = faceNormal(quad);
+      const lit = 0.78 + 0.34 * Math.max(0, n[0] * SUN_DIR[0] + n[1] * SUN_DIR[1] + n[2] * SUN_DIR[2]);
+      batch.push(quad,
+        [Math.min(255, colour[0] * lit), Math.min(255, colour[1] * lit), Math.min(255, colour[2] * lit)],
+        { alpha });
     }
-  }
-  // Edge lights and threshold greens
-  for (let d = -L / 2; d <= L / 2; d += 63) {
-    for (const side of [-1, 1]) {
-      r.glow([x + side * (W / 2 + 2.5), top + 1, z + d], 2.6, [255, 214, 130], 0.85);
-    }
-  }
-  for (let i = -4; i <= 4; i++) {
-    r.glow([x + i * 5.2, top + 1, z + L / 2 + 3], 2.8, [90, 255, 150], 0.9);
-    r.glow([x + i * 5.2, top + 1, z - L / 2 - 3], 2.8, [255, 90, 80], 0.9);
-  }
-  // Apron + hangar + tower
-  const apron = shade([96, 94, 90], [0, 1, 0]);
-  r.poly([[x + W / 2, top, z + 120], [x + W / 2 + 130, top, z + 120],
-          [x + W / 2 + 130, top, z + 330], [x + W / 2, top, z + 330]], apron);
-  const hangarC = [x + W / 2 + 88, y, z + 190];
-  box(r, [hangarC[0], y + 9, hangarC[2]], [34, 9, 24], 0,
-    { top: [150, 84, 62], side: [196, 178, 158] });
-  box(r, [hangarC[0], y + 20.5, hangarC[2]], [36, 2.6, 26], 0,
-    { top: [120, 64, 48], side: [150, 84, 62] });
-  const towerC = [x + W / 2 + 60, y, z + 300];
-  box(r, [towerC[0], y + 13, towerC[2]], [7, 13, 7], 0,
-    { top: [210, 204, 192], side: [188, 180, 166] });
-  box(r, [towerC[0], y + 29, towerC[2]], [9.5, 3.4, 9.5], 0,
-    { top: [70, 60, 54], side: [64, 96, 118] });
-  const blink = (Math.sin(time * 2.4) > 0.4) ? 0.95 : 0.12;
-  r.glow([towerC[0], y + 34.5, towerC[2]], 5, [255, 80, 70], blink);
-  // Windsock
-  const sock = [x - W / 2 - 26, y, z + 260];
-  r.line(sock, [sock[0], y + 11, sock[2]], [230, 230, 230], 2);
-  const wag = Math.sin(time * 3.1) * 0.16;
-  r.poly([[sock[0], y + 11, sock[2]], [sock[0] + 7.5, y + 10.2 + wag, sock[2] + 1.6],
-          [sock[0], y + 9.4, sock[2]]], shade([240, 120, 50], [0, 0, 1]));
-}
-
-function drawRing(r, ring, state, time) {
-  const seg = 22;
-  const tube = 1.15;
-  const cy = Math.cos(ring.yaw), sy = Math.sin(ring.yaw);
-  // Ring plane faces the course direction; local axes: right and up.
-  const right = [cy, 0, -sy];
-  const fwd = [-sy, 0, -cy];
-  const pulse = state === 'next' ? 0.82 + 0.18 * Math.sin(time * 4.2) : 1;
-  const base = state === 'next' ? [255, 176, 64]
-    : state === 'done' ? [96, 220, 140] : [150, 216, 226];
-  const pts = [];
-  for (let i = 0; i < seg; i++) {
-    const a = (i / seg) * Math.PI * 2;
-    pts.push([
-      ring.pos[0] + right[0] * Math.cos(a) * ring.radius,
-      ring.pos[1] + Math.sin(a) * ring.radius,
-      ring.pos[2] + right[2] * Math.cos(a) * ring.radius,
-    ]);
-  }
-  for (let i = 0; i < seg; i++) {
-    const a = pts[i], b = pts[(i + 1) % seg];
-    const aF = [a[0] + fwd[0] * tube, a[1], a[2] + fwd[2] * tube];
-    const bF = [b[0] + fwd[0] * tube, b[1], b[2] + fwd[2] * tube];
-    const aB = [a[0] - fwd[0] * tube, a[1], a[2] - fwd[2] * tube];
-    const bB = [b[0] - fwd[0] * tube, b[1], b[2] - fwd[2] * tube];
-    const glowCol = base.map((v) => Math.min(255, v * pulse * 1.25));
-    r.poly([aF, bF, bB, aB], glowCol, { alpha: state === 'done' ? 0.55 : 0.95 });
-    // inner rim highlight
-    const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
-    const inward = [ring.pos[0] - mid[0], ring.pos[1] - mid[1], ring.pos[2] - mid[2]];
-    const il = Math.hypot(...inward) || 1;
-    const aI = [a[0] + (inward[0] / il) * tube * 1.7, a[1] + (inward[1] / il) * tube * 1.7, a[2] + (inward[2] / il) * tube * 1.7];
-    const bI = [b[0] + (inward[0] / il) * tube * 1.7, b[1] + (inward[1] / il) * tube * 1.7, b[2] + (inward[2] / il) * tube * 1.7];
-    r.poly([a, b, bI, aI], glowCol, { alpha: state === 'done' ? 0.4 : 0.8 });
   }
   if (state === 'next') {
     // Light pillar so the target reads from across the island.
-    const [px, py, pz] = ring.pos;
-    const groundY = Math.max(0, heightAt(px, pz));
-    r.poly([[px - 3, groundY, pz], [px + 3, groundY, pz], [px + 3, py + ring.radius, pz], [px - 3, py + ring.radius, pz]],
-      [255, 190, 90], { alpha: 0.13, noFog: true });
-    r.glow(ring.pos, ring.radius * 1.5, [255, 180, 80], 0.16 * pulse);
-  }
-}
-
-function drawTrees(r) {
-  const cam = r.cam.pos;
-  for (const t of trees) {
-    const dist = Math.hypot(t.x - cam[0], t.z - cam[2]);
-    if (dist > 1450) continue;
-    const hgt = 13 * t.s, rad = 4.6 * t.s;
-    const green = mix([44, 96, 52], [86, 138, 66], t.tone);
-    const apex = [t.x, t.y + hgt, t.z];
-    const base = [[t.x - rad, t.y, t.z - rad], [t.x + rad, t.y, t.z - rad],
-                  [t.x + rad, t.y, t.z + rad], [t.x - rad, t.y, t.z + rad]];
-    for (let i = 0; i < 4; i++) {
-      const a = base[i], b = base[(i + 1) % 4];
-      const nrm = norm([(a[0] + b[0]) / 2 - t.x, rad * 0.55, (a[2] + b[2]) / 2 - t.z]);
-      r.poly([a, b, apex], shade(green, nrm));
+    const groundY = Math.max(0, heightAt(ring.pos[0], ring.pos[2]));
+    const top = ring.pos[1] + RING_RADIUS + 26;
+    for (let i = 0; i < 8; i++) {
+      const a1 = (i / 8) * Math.PI * 2, a2 = ((i + 1) / 8) * Math.PI * 2;
+      const r = 2.6;
+      batch.push([
+        [ring.pos[0] + Math.cos(a1) * r, groundY, ring.pos[2] + Math.sin(a1) * r],
+        [ring.pos[0] + Math.cos(a2) * r, groundY, ring.pos[2] + Math.sin(a2) * r],
+        [ring.pos[0] + Math.cos(a2) * r, top, ring.pos[2] + Math.sin(a2) * r],
+        [ring.pos[0] + Math.cos(a1) * r, top, ring.pos[2] + Math.sin(a1) * r],
+      ], [255, 205, 92], { alpha: 0.13 + 0.05 * pulse, noFog: true });
     }
   }
 }
 
-export function drawWorld(r, time, ringStates) {
-  if (!cloudImg) cloudImg = cloudSprite();
-  drawSea(r, time);
-  drawTerrain(r);
-  drawRunway(r, time);
-  drawTrees(r);
-  RINGS.forEach((ring, i) => drawRing(r, ring, ringStates[i], time));
-  for (const c of clouds) {
-    const x = c.x + ((time * c.speed) % 5600);
-    const wrapped = x > 2800 ? x - 5600 : x;
-    r.sprite([wrapped, c.y, c.z], c.size, cloudImg, 0.62);
+// --- clouds ---------------------------------------------------------------------------
+
+export const CLOUDS = [];
+{
+  for (let i = 0; i < 34; i++) {
+    const puffs = [];
+    const n = 5 + ((rng() * 5) | 0);
+    for (let j = 0; j < n; j++) {
+      puffs.push({
+        dx: (rng() - 0.5) * 380,
+        dy: (rng() - 0.5) * 56,
+        dz: (rng() - 0.5) * 170,
+        r: 44 + rng() * 88,
+      });
+    }
+    CLOUDS.push({
+      pos: [(rng() * 2 - 1) * 2600, 430 + rng() * 330, (rng() * 2 - 1) * 2600],
+      puffs,
+    });
   }
 }
